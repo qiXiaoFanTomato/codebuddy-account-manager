@@ -1,6 +1,6 @@
 package dev.codebuddy.account.hotswap
 
-import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.ide.plugins.IdeaPluginDescriptor
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
@@ -48,9 +48,28 @@ object CodeBuddyBridge {
     /** 动作触发来源标识 */
     private const val ACTION_PLACE = "CodeBuddyAccountManager"
 
+    /**
+     * 取插件描述符的反射入口。
+     *
+     * 拿别的插件的类加载器没有公开 API：`PluginManagerCore.getPlugin(PluginId)`
+     * 与 2024.3 之后的新入口 `PluginManager.getPlugin(PluginId)` 都被标为 `@ApiStatus.Internal`。
+     * 这里改用反射调用（签名多年未变），拿不到就返回 null，热切换自动降级为重启生效。
+     */
+    private val pluginDescriptorGetter: java.lang.reflect.Method? by lazy {
+        try {
+            Class.forName("com.intellij.ide.plugins.PluginManagerCore")
+                .getMethod("getPlugin", PluginId::class.java)
+        } catch (e: Exception) {
+            log.warn("找不到 PluginManagerCore.getPlugin，热切换不可用", e)
+            null
+        }
+    }
+
     /** CodeBuddy 插件类加载器；未安装返回 null */
     fun pluginClassLoader(): ClassLoader? = try {
-        PluginManagerCore.getPlugin(PluginId.getId(PLUGIN_ID))?.pluginClassLoader
+        val getter = pluginDescriptorGetter ?: return null
+        val descriptor = getter.invoke(null, PluginId.getId(PLUGIN_ID)) as? IdeaPluginDescriptor
+        descriptor?.pluginClassLoader
     } catch (e: Exception) {
         log.warn("获取 CodeBuddy 插件类加载器失败", e)
         null

@@ -1,8 +1,8 @@
 package dev.codebuddy.account.ui.views
 
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
+import dev.codebuddy.account.ui.foundation.AccountTable
 import dev.codebuddy.account.ui.foundation.AccountTableStyle
 import dev.codebuddy.account.ui.tokens.AccountUiColors
 import dev.codebuddy.account.usage.formatCredit
@@ -60,7 +60,7 @@ class ModelQuotaRulesEditor : JPanel(BorderLayout()) {
     private val downBtn = JButton("下移")
 
     private val tableModel = RulesTableModel()
-    private val table = JBTable(tableModel)
+    private val table = AccountTable(tableModel)
 
     init {
         background = AccountUiColors.panelBg

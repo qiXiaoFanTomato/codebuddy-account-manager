@@ -1,6 +1,5 @@
 package dev.codebuddy.account.ui.foundation
 
-import com.intellij.ui.render.RenderingUtil
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import dev.codebuddy.account.ui.tokens.AccountUiColors
@@ -17,6 +16,7 @@ import javax.swing.JTable
 import javax.swing.SwingConstants
 import javax.swing.table.DefaultTableCellRenderer
 import javax.swing.table.TableCellRenderer
+import javax.swing.table.TableModel
 
 
 
@@ -40,10 +40,10 @@ object AccountTableStyle {
         table.selectionBackground = AccountUiColors.brassSoft
         table.selectionForeground = AccountUiColors.textPrimary
         table.fillsViewportHeight = true
-        // 关掉平台自带的「鼠标所在行」底色：JBTable.prepareRenderer 会在单元格渲染器之后
-        // 再刷一层主题 hover 色（深色主题是 Gray3 #393B40），盖掉本表的浅色纸面，
-        // 深墨文字压在灰黑底上就看不见了。本表已有自己的 hover 高亮，平台的这层不要。
-        table.putClientProperty(RenderingUtil.PAINT_HOVERED_BACKGROUND, false)
+        // 平台自带的「鼠标所在行」底色由 [AccountTable] 在渲染后覆写：
+        // JBTable.prepareRenderer 会在单元格渲染器之后叠一层主题 hover 色（深色主题是 Gray3 #393B40），
+        // 盖掉本表的浅色纸面，深墨文字压在灰黑底上就看不见了。
+        // 平台开关 RenderingUtil.PAINT_HOVERED_BACKGROUND 是 Experimental API，这里不碰它。
 
         val header = table.tableHeader
         // 账本式表头：等宽小字 + 1.5px 墨蓝底线
@@ -111,7 +111,7 @@ object AccountTableStyle {
         })
     }
 
-    private const val HOVER_ROW_KEY = "codebuddy.account.hoverRow"
+    internal const val HOVER_ROW_KEY = "codebuddy.account.hoverRow"
 
     /** 单元格内边距：渲染时复用同一个实例，避免每个格子新建 Border */
     private val cellBorder = JBUI.Borders.empty(0, 8)
@@ -150,6 +150,30 @@ object AccountTableStyle {
     }
 }
 
+
+/**
+ * 纸面表格：在平台渲染完之后再刷一次本表配色。
+ *
+ * [JBTable.prepareRenderer] 会在单元格渲染器之后叠一层主题 hover 底色（深色主题是 Gray3 #393B40），
+ * 盖掉固定浅色的档案纸；平台开关 `RenderingUtil.PAINT_HOVERED_BACKGROUND` 被标为 Experimental API，
+ * 所以改用子类事后覆写，既保住固定浅色纸面，也不依赖实验性字段。
+ */
+class AccountTable(model: TableModel) : JBTable(model) {
+
+    override fun prepareRenderer(renderer: TableCellRenderer, row: Int, column: Int): Component {
+        val comp = super.prepareRenderer(renderer, row, column)
+        if (comp is JComponent) {
+            val hoverRow = getClientProperty(AccountTableStyle.HOVER_ROW_KEY) as? Int ?: -1
+            comp.background = when {
+                isRowSelected(row) -> AccountUiColors.brassSoft
+                row == hoverRow -> AccountUiColors.cardHoverBg
+                else -> AccountUiColors.tableBodyBg
+            }
+            comp.foreground = AccountUiColors.textPrimary
+        }
+        return comp
+    }
+}
 
 /** 让 JTable 也用统一配色（供未走 [AccountTableStyle] 的表格调用） */
 fun JTable.applyAccountTableColors() {

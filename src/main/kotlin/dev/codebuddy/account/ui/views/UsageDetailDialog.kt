@@ -6,7 +6,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.table.JBTable
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import dev.codebuddy.account.service.AccountLibrary
@@ -16,6 +15,7 @@ import dev.codebuddy.account.ui.components.DialogTopBar
 import dev.codebuddy.account.ui.components.FullWidthColumn
 import dev.codebuddy.account.ui.components.JellyButton
 import dev.codebuddy.account.ui.components.JellyButtonVariant
+import dev.codebuddy.account.ui.foundation.AccountTable
 import dev.codebuddy.account.ui.foundation.AccountTableStyle
 import dev.codebuddy.account.ui.tokens.AccountUiColors
 import dev.codebuddy.account.ui.tokens.AccountUiSpacing
@@ -77,7 +77,7 @@ class UsageDetailDialog(private val project: Project) : DialogWrapper(project) {
     private lateinit var topBar: DialogTopBar
 
     private val tableModel = UsageTableModel()
-    private val table = JBTable(tableModel)
+    private val table = AccountTable(tableModel)
 
     private var records: List<UsageRecord> = emptyList()
     private var pageIndex = 1

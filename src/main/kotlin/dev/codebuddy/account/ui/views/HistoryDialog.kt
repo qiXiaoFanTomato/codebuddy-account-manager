@@ -748,6 +748,8 @@ class HistoryDialog(
             Messages.showInfoMessage(project, "请先选择一个会话。", "导出会话")
             return
         }
+        // 三参（extensions 为 vararg）在 2024.1 起被标 deprecated，但 2022.3 只有这一个构造器，
+        // 传两参会编译成同一个三参调用并丢掉扩展名过滤，保留三参
         val descriptor = FileSaverDescriptor("导出会话", "选择保存位置", "md")
         val dialog = FileChooserFactory.getInstance().createSaveFileDialog(descriptor, project)
         val safeName = conv.name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40).ifBlank { "conversation" }
