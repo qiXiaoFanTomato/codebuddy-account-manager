@@ -197,7 +197,10 @@ internal object RiskClassifier {
      * 直接落到宿主默认策略上，等于静默放行。
      */
     private fun isHostSafety(head: String, tokens: List<String>): Boolean = when (head) {
-        "remove-item", "ri" -> hasFlag(tokens, "-recurse") || hasFlag(tokens, "-r")
+        // 实测（2026-11-25）：`Remove-Item vc-verify.cjs -Force`（没有 -Recurse）也被宿主判成
+        // `security.powershellRecursiveDelete`，所以 -Force 同样要算进来
+        "remove-item", "ri" ->
+            hasFlag(tokens, "-recurse") || hasFlag(tokens, "-r") || hasFlag(tokens, "-force")
         "powershell", "pwsh" -> true
         "node" -> hasFlag(tokens, "-e") || hasFlag(tokens, "--eval")
         else -> false

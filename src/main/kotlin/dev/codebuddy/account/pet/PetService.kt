@@ -146,6 +146,10 @@ class PetService : Disposable {
         val app = ApplicationManager.getApplication()
         if (app.isHeadlessEnvironment) return
         if (!PetSettings.getInstance().enabled) return
+        // 页面代点与原生框探测是「进程内」能力：确认卡渲染在哪个 IDE 进程，只有那个进程点得到。
+        // 桌宠窗口与日志通道由持有者进程独占，这两个通道不能跟着窗口走，必须每个进程各启一份，
+        // 否则多开时另一个窗口里的确认卡（含宿主 SafetyRule 拦下的危险命令）没有任何通道能处理。
+        startLocalChannels()
         if (!started.compareAndSet(false, true)) return
 
         connectBus()
@@ -154,6 +158,25 @@ class PetService : Disposable {
         SilentMode.startWatch()
         ensureOwnership()
         refreshDataAsync()
+    }
+
+    /**
+     * 启停本进程的页面观察与宿主原生框探测（不依赖桌宠窗口）。
+     *
+     * 两个通道都不弹窗、只负责「认卡 + 点按钮」，提示统一走 [CbEventCenter]：
+     * 持有桌宠的进程弹桌宠卡，其余进程退回 IDE 通知。
+     */
+    private fun startLocalChannels() {
+        try {
+            CbWebObserver.start()
+        } catch (e: Exception) {
+            log.warn("页面观察启动失败", e)
+        }
+        try {
+            HostConfirmWatcher.start()
+        } catch (e: Exception) {
+            log.warn("宿主确认框探测启动失败", e)
+        }
     }
 
     /** 设置页开关：立即生效（关闭时释放单例锁，其他 IDE 实例可接管） */
@@ -798,14 +821,24 @@ class PetService : Disposable {
         val ctx = approvalContext(request)
 
         // ② 宿主 SafetyRule 会在 hook 之外再拦一次（实测 `Safety rule triggered despite hook presence`），
-        //    hook 返回 allow 也逃不掉它的原生三选一框。立刻让位、不阻塞脚本，
-        //    由日志通道弹常驻只读卡提醒。静默模式对这三类同样无效——这是宿主的硬约束。
+        //    hook 返回 allow 也逃不掉它的原生三选一框。立刻让位、不阻塞脚本：
+        //    提示走日志通道，代点由页面注入（JCEF 卡）或 [HostConfirmWatcher]（Swing 原生框）
+        //    按危险档位处理。静默模式对这三类同样无效——这是宿主的硬约束。
         if (risk.hostSafety) {
             PetAuditLog.approval(
                 source = "hook", auto = false, kind = "hostSafety", via = "passthrough",
                 label = request.toolName, what = request.detail,
                 project = ctx.project, sessionId = request.sessionId,
                 danger = !risk.normal, risk = risk.top.name,
+            )
+            // 让位本身不出声：日志可能整段断写、页面与原生框探测也可能都没覆盖到，
+            // 那种情况下主人只看到宿主的框一直挂着，不知道桌宠为什么不管，所以这里必须提示一次
+            PetNotifier.notify(
+                PetNotifier.Level.WARN,
+                "这类命令交给宿主安全规则，桌宠不代点",
+                "「${ctx.project}」${request.detail.take(60)}\n" +
+                    "请到 CodeBuddy 的「运行 / 跳过 / 拒绝」里自己选",
+                durationMs = 12_000,
             )
             return ApprovalDecision.PASSTHROUGH
         }

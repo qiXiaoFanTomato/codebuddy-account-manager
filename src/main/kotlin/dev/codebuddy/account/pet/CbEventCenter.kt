@@ -650,12 +650,11 @@ object CbEventCenter {
      * 宿主原生确认框被同进程探测器认出（[HostConfirmWatcher]）。
      *
      * 这是最后一道兜底：连日志与 `waiting_user_input` 都没有信号时，直接看那个 Swing 框本身。
-     * 只提醒、不代点——原生的「运行 / 跳过 / 拒绝」插件点不到。
+     * 危险档位不是「一直问」时，探测器会在这个框上自己点「运行」（[onHostDialogAutoApprove]），
+     * 这里只负责第一时间的提醒。
      */
     fun onHostDialogConfirm(dialogText: String) {
-        val active = activeProjects().firstOrNull()
-        val where = if (active == null) "当前项目"
-        else whereText(active.project, active.workspace).ifBlank { active.project }
+        val where = activeWhere()
         PetAuditLog.approval(
             source = "dialog", auto = false, kind = "hostDialog", via = "swing",
             label = "", what = dialogText.take(160), project = where, sessionId = "",
@@ -665,10 +664,44 @@ object CbEventCenter {
             "宿主在等主人确认",
             where,
             dialogText.take(160),
-            "这是 CodeBuddy 自己弹的原生框「运行 / 跳过 / 拒绝」，桌宠点不到也不会替主人点，" +
-                "请直接在那个框里选；选完这张卡自动收起。",
+            "这是 CodeBuddy 自己弹的原生框「运行 / 跳过 / 拒绝」。危险档位不是「一直问」时，" +
+                "桌宠会按设定的秒数替主人点「运行」；设成「一直问」就只能自己点。",
         )
         record("approval", "宿主在等主人确认", "「$where」原生确认框", false)
+    }
+
+    /**
+     * 宿主原生确认框被本进程探测器代点（[HostConfirmWatcher]）。
+     *
+     * 只有 Swing 实现的原生框才点得到；JCEF 内联卡走页面注入那条通道。
+     */
+    fun onHostDialogAutoApprove(dialogText: String) {
+        val where = activeWhere()
+        PetAuditLog.approval(
+            source = "dialog", auto = true, kind = "hostDialog", via = "swing",
+            label = "", what = dialogText.take(160), project = where, sessionId = "",
+            credit = false, danger = true,
+        )
+        PetApprovalHistory.record(
+            project = where, title = "", tool = "原生框代点",
+            what = dialogText.take(160), auto = true, danger = true, source = "dialog",
+        )
+        val ordinal = autoApprovalsToday() + 1
+        // record(auto = true) 内部会计入今日代点，这里不重复调 countAutoApproval
+        record("approval", "我先替主人点了宿主危险确认", "「$where」$dialogText", true)
+        PetNotifier.notify(
+            PetNotifier.Level.WARN,
+            "我先替主人点了宿主危险确认",
+            "「$where」${dialogText.take(80)}（今日第 $ordinal 次代点）",
+            durationMs = 12_000,
+        )
+    }
+
+    /** 探测器不知道属于哪个项目：取最近活跃的那个，取不到就写「当前项目」 */
+    private fun activeWhere(): String {
+        val active = activeProjects().firstOrNull()
+        return if (active == null) "当前项目"
+        else whereText(active.project, active.workspace).ifBlank { active.project }
     }
 
     /** 日志通道的异常结束事件 */
@@ -736,13 +769,14 @@ object CbEventCenter {
         markConfirmNoticed(ws.ifBlank { displayName })
         // 等待确认的提示同样要标出项目与对话标题，多开时才认得出是哪一条
         val where = whereText(displayName, ws).ifBlank { displayName }
-        // 日志通道的危险行只可能来自宿主的 [SafetyRule]：它在 hook 之外独立判定，
-        // 页面注入点不到那个原生 Swing 框，所以**一律**弹常驻卡，不受「页面会超时代点」影响。
-        val hostSafety = dangerous && source == "log"
-        // 没有任何通道会替主人点（扣费、宿主安全规则、设置成「一直问」的普通/危险确认）：
+        // 没有任何通道会替主人点（扣费、设置成「一直问」的普通 / 危险确认）：
         // 一律弹**常驻只读卡**——写明为什么不代点，一直挂到主人自己点掉或宿主动作完成。
         // 12 秒就消失的普通提示在这类场景等于没提醒，主人回来只看到命令还卡着。
-        if (!auto && (credit || hostSafety || !willAutoApprove(settings, dangerous, source))) {
+        //
+        // 宿主 [SafetyRule] 拦下的危险命令（日志通道的 `source=log, danger=true`）也走同一判定：
+        // 它同样是聊天面板里的一张确认卡，危险档位不是「一直问」时页面注入会到点补一次「运行」，
+        // 此时只发 12 秒提示；只有确实没人会点才弹常驻卡。
+        if (!auto && (credit || !willAutoApprove(settings, dangerous, source))) {
             val (title, reason) = manualConfirmText(credit, dangerous, source)
             // 日志通道的正文前缀是「危险命令：」，卡片标题已经说了，这里去掉避免重复
             PetService.getInstance()
@@ -789,10 +823,11 @@ object CbEventCenter {
             }
         }
         // HOOK 模式下页面只做「普通确认」的兜底代点（宿主 Auto-run 关闭时会弹那张卡）：
-        // 普通确认要求普通档位是 ALLOW，危险卡仍只有 AUTO 才会被点，没有超时补刀通道。
+        // 普通确认要求普通档位是 ALLOW；危险卡里「自动放行」立即点、「问，超时放行」到点补刀，
+        // 只有「一直问」没有任何通道会点。宿主 SafetyRule 截下的危险命令同样落在页面代点里。
         if (mode != CbApprovalMode.HOOK || !CbWebObserver.isConnected()) return false
         if (settings.cbApprovalNormal != CbNormalPolicy.ALLOW) return false
-        return if (dangerous) settings.cbApprovalDanger == CbDangerPolicy.AUTO else true
+        return if (dangerous) settings.cbApprovalDanger != CbDangerPolicy.ASK else true
     }
 
     /** 必须主人亲手点的确认：卡片标题 + 为什么不代点 */

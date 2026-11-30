@@ -197,8 +197,8 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
                 addLabeledComponent("处理方式：", approvalModeCombo)
                 addComponent(approvalHint)
                 addLabeledComponent("普通命令（仅页面代点）：", approvalNormalCombo)
-                addLabeledComponent("危险命令（仅页面代点）：", approvalDangerCombo)
-                addLabeledComponent("桌宠弹窗等待（秒）：", hookSecondsSpinner)
+                addLabeledComponent("危险命令（页面 / 安全规则卡）：", approvalDangerCombo)
+                addLabeledComponent("确认超时放行（秒）：", hookSecondsSpinner)
                 addLabeledComponent("页面超时放行等待（分钟）：", cbAutoApproveSpinner)
             })
             .addVerticalGap(JBUI.scale(8))
@@ -278,8 +278,11 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
         // 普通 / 危险两档只服务于页面代点：那条通道看不到命令原文，分不了类；
         // 桌宠弹窗通道改由下面的分类矩阵逐类决定
         approvalNormalCombo.isEnabled = pageMode
-        approvalDangerCombo.isEnabled = pageMode
+        // 危险档位在 HOOK 模式下同样生效：宿主 [SafetyRule] 截下的命令（PowerShell 递归删除 /
+        // 脚本执行 / node -e）hook 根本收不到，只能由页面注入在危险卡上按这一档处理
+        approvalDangerCombo.isEnabled = mode != CbApprovalMode.NONE
         riskCombos.values.forEach { it.isEnabled = mode != CbApprovalMode.NONE }
+        // 危险卡的「超时放行」与桌宠气泡共用这个秒数（PAGE 模式的补刀按下面的分钟计）
         hookSecondsSpinner.isEnabled = mode == CbApprovalMode.HOOK
         cbAutoApproveSpinner.isEnabled = pageMode
         // 静默必须有通道去放行：「不干预」时开了也不会生效，直接禁掉避免误解
@@ -291,14 +294,20 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
             CbApprovalMode.HOOK -> "桌宠气泡给同意 / 取消，按「危险命令分类放行」逐类处理"
         }
         val active = mode != CbApprovalMode.NONE
-        val auto = pageMode && danger == CbDangerPolicy.AUTO
-        val timeoutAllow = pageMode && danger == CbDangerPolicy.ASK_THEN_ALLOW
+        val auto = active && danger == CbDangerPolicy.AUTO
+        val timeoutAllow = active && danger == CbDangerPolicy.ASK_THEN_ALLOW
         val lines = ArrayList<String>()
         lines.add(main)
-        if (auto) lines.add("页面通道：危险确认会自动点「允许」；凭证 / 扣费 / 对外分发仍要人工")
+        if (auto) lines.add("危险确认会自动点「允许」；凭证 / 扣费 / 对外分发仍要人工")
         if (timeoutAllow) {
-            val wait = "${(cbAutoApproveSpinner.value as? Number)?.toInt() ?: PetSettings.getInstance().cbAutoApproveMinutes} 分钟"
-            lines.add("页面通道：危险确认等 $wait 没人管就自动放行；凭证 / 扣费 / 对外分发仍要人工")
+            if (mode == CbApprovalMode.HOOK) {
+                val sec = (hookSecondsSpinner.value as? Number)?.toInt()
+                    ?: PetSettings.getInstance().cbApprovalTimeoutSeconds
+                lines.add("危险确认（含宿主安全规则拦截的命令）等 $sec 秒没人管就自动点「运行」；凭证 / 扣费 / 对外分发仍要人工")
+            } else {
+                val wait = "${(cbAutoApproveSpinner.value as? Number)?.toInt() ?: PetSettings.getInstance().cbAutoApproveMinutes} 分钟"
+                lines.add("页面通道：危险确认等 $wait 没人管就自动放行；凭证 / 扣费 / 对外分发仍要人工")
+            }
         }
         // 分类矩阵里选了「直接放行」的类别要显式列出来，避免主人忘了自己开过
         if (mode == CbApprovalMode.HOOK) {
@@ -312,7 +321,8 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
         // 宿主的 [SafetyRule] 在 hook 之外还有一道，hook 的 allow 豁免不了它（实测
         // `Safety rule triggered despite hook presence`）；这类命令桌宠弹常驻卡提醒但不代点
         if (active) {
-            lines.add("PowerShell 递归删除 / 脚本执行 / node -e 这类命令由宿主安全规则拦截，桌宠会弹卡一直提醒但不代点，请在宿主弹框里自己点")
+            lines.add("PowerShell 递归删除 / 脚本执行 / node -e 由宿主安全规则拦截，hook 豁免不了；" +
+                "危险档位不是「一直问」时由页面按上面的秒数补点「运行」，否则只弹卡提醒")
             // 扣费与「一直问」的确认同样没有任何通道代点，卡片一直挂着等主人自己点
             lines.add("扣费确认、以及分类里选「问，一直等主人确认」时，桌宠也弹这种常驻卡，不代点")
             // 状态对账兜底：宿主改确认文案 / 并行调用 / 重启错过日志时，按会话状态补一条
@@ -322,7 +332,7 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
         if (mode == CbApprovalMode.HOOK) {
             // hook 的 allow 改不了宿主的 needConfirm：宿主 Auto-run 关着时照样弹「确认执行命令」，
             // 普通命令改由页面兜底点「运行」，否则主人每一条都要自己点
-            lines.add("宿主若仍弹「确认执行命令」，普通命令由页面自动点「运行」；危险 / 扣费卡仍要主人自己点")
+            lines.add("宿主若仍弹「确认执行命令」，普通命令由页面自动点「运行」；扣费卡仍要主人自己点")
             when {
                 ApprovalChannel.isHookBroken() ->
                     lines.add("当前宿主没有执行 hook：桌宠弹窗用不了，已自动改用页面代点（超时按分钟计）")

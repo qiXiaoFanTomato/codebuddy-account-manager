@@ -233,6 +233,20 @@ object CbWebObserver {
                 "noDisturbDanger",
                 silent || (autoAllowNormal && settings.cbApprovalDanger == CbDangerPolicy.AUTO),
             )
+            // 危险卡的「超时放行」：宿主 SafetyRule 拦下的命令（Remove-Item -Force 等）
+            // 既不走 hook 也不进 hookFallback，只能靠页面注入自己计时点一次「运行」。
+            // 与 HOOK 气泡共用 cbApprovalTimeoutSeconds，语义都是「问，没人管就放行」；
+            // PAGE 模式已有日志通道的分钟级补刀，这里不再叠加一套，避免两处都点。
+            addProperty(
+                "dangerAutoAfterMs",
+                if (effective == CbApprovalMode.HOOK && autoAllowNormal &&
+                    settings.cbApprovalDanger == CbDangerPolicy.ASK_THEN_ALLOW
+                ) {
+                    settings.cbApprovalTimeoutSeconds * 1000L
+                } else {
+                    0L
+                },
+            )
             // 静默标记：脚本据此跳过 blocked 正则（凭证外发也放行）
             addProperty("silent", silent)
             // 静默但保留红线时，扣费卡仍然整卡跳过
@@ -496,14 +510,16 @@ object CbWebObserver {
           // 否则 flush 不带速率段，实时读数永远出不来。旧脚本的定时器会继续跑，
           // 但它写的报文没有速率段，上层按「读不到速率」处理，不会算错；
           // 两边事件重复的部分由 [CbEventCenter] 的去重表挡住，页面刷新后只剩新脚本。
-          if (W.__cbPet && W.__cbPet.alive && W.__cbPet.ver === 4) {
+          // ver 5：危险卡「超时放行」。改逻辑必须升版本号，否则页面里已注入的 v4 会直接 return，
+          // 运行中的面板永远拿不到新脚本，只能等页面刷新。
+          if (W.__cbPet && W.__cbPet.alive && W.__cbPet.ver === 5) {
             W.__cbPet.cfg = W.__cbPetCfg || {};
             return;
           }
           var boot = String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8);
           var seq = 0, queue = [], cfg = W.__cbPetCfg || {}, pending = 0;
           var PREFIX = 'CBPET1|';
-          var api = { alive: true, cfg: cfg, ver: 4 };
+          var api = { alive: true, cfg: cfg, ver: 5 };
           W.__cbPet = api;
 
           var APPROVE_ONCE = /^(允许|允许一次|允许访问|运行|确认执行|批准|同意|确认允许|Allow|Allow once|Run|Yes)${'$'}/i;
@@ -682,6 +698,32 @@ object CbWebObserver {
             var hit = /(包含危险命令[^。？?]*[。？?]?|是否[^。？?]{0,40}[。？?]?|检测到[^。？?]{0,40})/.exec(ctx);
             return (hit ? hit[1] : ctx).slice(0, 70) || '一个操作需要确认';
           }
+          // 危险卡的「超时放行」。宿主 SafetyRule 拦下的命令（Remove-Item -Force 等）
+          // 既不触发 hook 回调，也不在 hookFallback 的普通卡范围内：宿主在自己的
+          // TerminalExecutor 里就把它截住了（日志原文 despite hook presence）。
+          // 这种卡只能靠页面注入自己计时，到点补一次「运行」，否则主人不点就一直卡着。
+          // 只在危险档位为「问，超时放行」时生效（cfg.dangerAutoAfterMs > 0）。
+          function approveDangerLater(found) {
+            try {
+              var c = api.cfg || {};
+              var waitMs = Number(c.dangerAutoAfterMs || 0);
+              if (!(waitMs > 0)) return;
+              // 只补刀首次扫描就判定为危险卡、且不是扣费 / 凭证外发的那些
+              if (found.box.getAttribute('data-cb-pet-danger') !== '1') return;
+              if (found.box.getAttribute('data-cb-pet-auto')) return;
+              var since = Number(found.box.getAttribute('data-cb-pet-ask-at') || 0);
+              if (!since || Date.now() - since < waitMs) return;
+              var target = pickTarget(found.list);
+              if (!target) return;
+              found.box.setAttribute('data-cb-pet-auto', '1');
+              try { target.el.click(); } catch (e) { return; }
+              emit('approval', 'timeout|' + found.ctx.slice(0, 90), {
+                what: describe(found.ctx), danger: true, kind: target.kind, via: 'timeout',
+                label: txt(target.el).slice(0, 20), credit: false,
+                sessionId: sessionIdOf(found.box), auto: true, blocked: false
+              });
+            } catch (e) {}
+          }
           // 扫描根收敛：MutationObserver 只把变化点所在的确认卡容器排队，
           // 快路径不遍历整页；队列为空时先扫弹层容器，仍找不到才低频退回整文档。
           var rootQueue = [];
@@ -729,6 +771,16 @@ object CbWebObserver {
               if (!od || od === doc) roots.push(r); else kept.push(r);
             }
             rootQueue = kept;
+            // 待超时补刀的危险卡直接作为扫描根：主人在等的时候页面是静止的，没有 DOM 变化，
+            // 兜底选择器也匹配不到内联确认卡（它不是 dialog / modal 容器），只靠每 5 轮整页扫
+            // 会让「超时放行」严重滞后。
+            try {
+              var waiting = doc.querySelectorAll('[data-cb-pet-ask-at]');
+              for (i = 0; i < waiting.length; i++) {
+                if (waiting[i].getAttribute('data-cb-pet-auto')) continue;
+                roots.push(waiting[i]);
+              }
+            } catch (e) {}
             if (!roots.length) {
               // 兜底先只扫弹层容器（确认卡一定是弹层），扫不到才每 5 轮整页扫一次：
               // 流式输出时变化触发每 300ms 一轮，整页 querySelectorAll 不能每轮都跑
@@ -750,13 +802,21 @@ object CbWebObserver {
                 if (!APPROVE_ONCE.test(label) && !SESSION.test(label)) continue;
                 if (!visible(btn)) continue;
                 var found = decisionBox(btn);
-                if (!found || found.box.getAttribute('data-cb-pet-ask')) continue;
+                if (!found) continue;
+                // 已经报告过的卡不再重复 emit，但危险卡的超时补刀要继续盯着这张卡
+                if (found.box.getAttribute('data-cb-pet-ask')) {
+                  approveDangerLater(found);
+                  continue;
+                }
                 var target = pickTarget(found.list);
                 if (!target) continue;
-                found.box.setAttribute('data-cb-pet-ask', '1');
                 var credit = CREDIT.test(found.ctx);
                 var danger = DANGER.test(found.ctx);
                 var blocked = BLOCK.test(found.ctx);
+                found.box.setAttribute('data-cb-pet-ask', '1');
+                found.box.setAttribute('data-cb-pet-ask-at', String(Date.now()));
+                found.box.setAttribute(
+                  'data-cb-pet-danger', (danger && !blocked && !credit) ? '1' : '0');
                 var base = {
                   what: describe(found.ctx), danger: danger, kind: target.kind,
                   via: found.via, label: txt(target.el).slice(0, 20),
