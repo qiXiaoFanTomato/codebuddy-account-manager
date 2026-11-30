@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "dev.codebuddy.account"
-version = "0.50.3"
+version = "0.50.6"
 
 repositories {
     maven { url = uri("https://maven.aliyun.com/repository/public") }
@@ -94,6 +94,8 @@ intellijPlatform {
     pluginVerification {
         ides {
             ide(IntelliJPlatformType.IntellijIdeaCommunity, "2022.3.3")
+            // 本机装了新版 IDE 时可临时追加一行，验证高版本上的 internal / experimental 告警：
+            // local("D:/Program Files/JetBrains/IntelliJ IDEA 2026.2")
         }
     }
 }

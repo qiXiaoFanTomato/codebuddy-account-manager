@@ -88,6 +88,8 @@ CodeBuddy Account Manager is a JetBrains IDE plugin for managing multiple CodeBu
   <li>历史同步只处理目标账号已存在的工作区目录，只新增不覆盖。</li>
   <li>今日签到与成长中心接口非官方公开接口，路径与字段可能随版本变化，失败只提示且可在设置页改路径或关闭。</li>
   <li>模型限额只做统计与预警，不会拦截 CodeBuddy 客户端的模型调用。</li>
+  <li>桌宠弹窗确认需要往 CodeBuddy 的 settings.json 增加一条 PreToolUse hook：只有用户在弹窗里点「写入并备份」后才会写，写入前自动备份为 settings.json.pet-bak，可在看板「撤销写入」撤回；不点同意则一个字都不写。</li>
+  <li>插件只访问 CodeBuddy 官方接口与本机配置文件，不上传账号、凭据或项目内容到任何第三方服务器。</li>
 </ul>
 
 <h3>源码与反馈</h3>

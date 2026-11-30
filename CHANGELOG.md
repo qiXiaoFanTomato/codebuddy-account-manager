@@ -2,18 +2,60 @@
 
 本项目的所有重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.50.5] - 2026-11-25
+
+### 变更
+- 去掉 1 处 Experimental API：表格不再用 `RenderingUtil.PAINT_HOVERED_BACKGROUND` 关平台 hover 底色，改由 `AccountTable` 在平台渲染之后重刷纸面配色。
+- 去掉 1 处 Internal API：热切换取 CodeBuddy 插件类加载器改走反射调用 `PluginManagerCore.getPlugin`，拿不到就返回 null，自动降级为重启生效。
+- 「重置插件状态」只保留 `ActionUtil.invokeAction` 一条路径，删除直接调用 `AnAction.update` / `actionPerformed` 的后备分支（OverrideOnly，且实测会被判 disabled 后静默失败）。
+- 市场描述补充两条声明：桌宠弹窗只在主人点「写入并备份」后改写 CodeBuddy 的 settings.json（可撤销），插件不上传账号、凭据或项目内容。
+
+### 说明
+- IntelliJ Plugin Verifier：2022.3.3（IC-223.8836.41）**零告警 Compatible**，2026.2（IU-262.8665.258）Compatible，仅剩 6 处 deprecated API（不影响兼容）。
+- 审核侧「IDE run 超时」来自 IDE 自身的 SettingsSync 工具窗：打开 "Backup and Sync History" 时抛 `Cannot find the Backup and Sync storage` 并弹错误框，堆栈落在 `com.intellij.settingsSync.core.git.SettingsHistoryToolWindowFactory`，与本插件无关。
+
+## [0.50.4] - 2026-11-25
+
+### 新增
+- 危险卡「超时放行」：宿主 SafetyRule 截下的命令（`Remove-Item -Force`、脚本执行、`node -e`）既不触发 hook 回调，也不在普通确认卡的兜底范围内，改为页面注入自己计时，到点补点一次「运行」，等待秒数与桌宠气泡共用「确认超时放行（秒）」；凭证、扣费、对外分发仍不代点。
+- 宿主原生确认框代点：新增同进程 Swing 窗口探测器，认出「运行 / 跳过 / 拒绝」框后，在危险档位不是「一直问」时替主人点「运行」，并写一条代点台账（`via=swing`）；JCEF 内联卡仍走页面注入通道。
+- 页面代点与原生框探测改为每个 IDE 进程各启一份，不再跟随桌宠单例：多开时另一个窗口里的确认卡也有通道处理，提示仍由持有桌宠的进程统一发。
+
+### 变更
+- 「危险命令」档位在 hook 模式下同样生效，设置页标签改为「危险命令（页面 / 安全规则卡）」，超时项改为「确认超时放行（秒）」。
+- 页面注入脚本升到 v5，运行中的面板不用刷新也能拿到危险卡超时逻辑。
+- `Remove-Item` 带 `-Force` 也归入宿主安全规则类（实测 `Remove-Item xxx -Force` 触发 `security.powershellRecursiveDelete`）。
+
+## [0.50.3] - 2026-11-25
 
 ### 新增
 - 权限放行按风险分类：桌宠弹窗通道把命令分成「普通 / 删除 / Git 破坏 / 系统与磁盘 / 提权 / 脚本执行 / 对外分发」七类（另加凭证、扣费两条红线），每类可独立选「一直问 / 问但超时放行 / 直接放行」，设置页逐行可调。
 - 静默运行：一键放行全部确认。带时间盒（1~480 分钟，默认 30）、重启 IDE 自动失效、凭证 / 扣费默认仍人工（可单独勾选放开）、每 20 次放行提醒一次、状态栏常驻标识、逐条审计（`via=silent`）；入口在「桌宠设置 → 静默运行」与 Tools 菜单「开启静默运行」。
 - 账号面板新增「添加账号」窗口，三条入口：OAuth 授权（`/v2/plugin/auth/state` 取 state → 浏览器授权 → 轮询 `/auth/token` 换 token → `/login/account` 补账号信息）、粘贴 Token / 凭据 JSON（裸 token 走 `/v2/plugin/accounts` 反查）、本地扫描 auth 目录或手选 `.info` 文件。
+- 审批通道自动让位：按宿主 hook 实际执行证据判定可用性，hook 失效时让位到页面代点并双向留门闩防抖；hook 安装支持结构判定、修复迁移、撤销写入与写入前备份；新增代点台账（逐行 jsonl）与记录查看窗口。
+- 看板卡片引入重要级别（核心 / 重要 / 辅助 / 参考）决定默认顺序与展开，未手动改过布局时始终走默认布局；新增 hook 配置、代点记录、对话活跃与限流、桌面宠物状态卡。
+- 用量统计指标卡增加「约合人民币」「约合输出 token」，并标注折算口径；桌宠右键菜单改为「用量统计」。
+- 凭据到期预警：汇总已过期与 3 天内失效的账号，按剩余时长给「天 / 小时」文案，桌宠与 IDE 气泡双通道提醒。
+- 账号面板新增「强制刷新 CodeBuddy」：切到 EDT 触发宿主「重置插件状态」动作，逐个重启已打开项目的内核，带进度、取消与部分失败汇总。
 
 ### 变更
 - 命令风险判定由裸子串匹配改为「先判工具类型 → 按 `&& || ; |` 切段 → 认命令位 → 命令名 + 参数位」，修掉三类实测错判：`npm run format` 被判磁盘格式化、`scp-notes.md` 这类路径被判对外分发、`echo "rm -rf /"` 被判删除；同时补上此前漏报的 `mkfs.ext4`、PowerShell 别名、`sudo -u root rm` 这类写法。
 - 摘要为空或被截断时归「无法识别」，任何分类策略都不能把它配置成直接放行；截断时即使命中删除类也强制走人工。
 - 页面代点通道支持静默：跳过卡片正文的风险词限制，但仍然只点「允许一次」，不点「本次会话内始终允许」，避免时间盒到期后该会话仍处于全放行。
 - 「普通命令 / 危险命令」两档明确为页面代点通道专用（该通道看不到命令原文，无法分类）；桌宠弹窗通道改用分类矩阵。
+- 状态栏输出速度改为实时采样：页面通道按字符采样给亚秒级读数，日志通道保留步末真实 token 数，页面通道不可用时退回步末口径。
+- 启动流程改后台装配：读索引、首次 auth 目录导入、待生效切换迁到后台线程池，只留主题恢复在 EDT，消除首帧卡顿。
+- 看板 6 处 tracker 回包改走 120ms 去抖合并重建，保留滚动位置与 hover 状态。
+- 读盘与轮询降频：历史扫描加 5 秒结果缓存，额度缓存按 `lastModified:size` 命中内存快照，状态栏轮询 500ms → 1000ms。
+- 账号列表复用卡片就地换数据，不再整表重建；桌宠降低网页观察与绘制开销（空闲停止重绘、动画帧缓冲复用）。
+- 界面按 tokens / foundation / components / views / statusbar 分层收敛，新增 `AGENTS.md` 与 `design/DESIGN-SYSTEM.md` 作为界面规范来源。
+- 显式随包分发 `kotlin-stdlib`：2022.3 内置 stdlib 缺 `kotlin.enums`，此前在 IntelliJ Plugin Verifier 上判 CRITICAL。
+
+### 修复
+- 热插拔触发宿主 action 的写法在 2024.3+ 被标记待移除，改走平台公开入口 `ActionUtil.invokeAction`。
+- 添加账号窗口在模态状态下状态停在「正在申请授权链接」：统一改走 `ModalityState.any()` 队列。
+- 桌面提示的对话标题取到陈旧会话：当前会话无标题且就是最新一条时返回「新对话」；同一 workspace 命中多份 `index.json` 时取修改时间最新的。
+- 新增账号与工具栏动作在非账号视图错误显示，改为按视图整条显隐工具栏。
 
 ### 风险说明
 - 静默运行期间所有确认直接放行（勾选红线时含凭证与扣费），删除、外发、扣费均可能发生且不可回滚。到期或重启 IDE 自动关闭，请留意状态栏「● 静默 Nm」标识。
