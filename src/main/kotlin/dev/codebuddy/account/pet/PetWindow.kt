@@ -3,6 +3,7 @@ package dev.codebuddy.account.pet
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
+import com.intellij.openapi.ui.Messages
 import com.intellij.util.ui.JBUI
 import dev.codebuddy.account.pet.PetWhisper.Motion
 import dev.codebuddy.account.service.AccountLibrary
@@ -299,10 +300,48 @@ class PetWindow(
                 }
             }
         )
+        menu.add(JMenuItem(silentMenuText()).apply { addActionListener { toggleSilent() } })
         menu.addSeparator()
         menu.add(JMenuItem("桌宠设置…").apply { addActionListener { openSettings() } })
         menu.add(JMenuItem("先躲起来").apply { addActionListener { onHide() } })
         menu.show(canvas, e.x, e.y)
+    }
+
+    /** 静默运行菜单项文案：开启中显示剩余分钟，便于一眼看出还剩多久 */
+    private fun silentMenuText(): String {
+        val s = PetSettings.getInstance()
+        if (!SilentMode.isActive(s)) return "静默运行（${SilentMode.DEFAULT_MINUTES} 分钟）"
+        val left = (SilentMode.remainingMillis(s) + 59_999L) / 60_000L
+        return "结束静默（剩 $left 分钟）"
+    }
+
+    /**
+     * 静默运行开关：开启方向要二次确认（等于全放行），关闭立即生效。
+     *
+     * 与 Tools 菜单的 `ToggleSilentModeAction` 保持同一口径：默认时长、红线仍人工，
+     * 把「宿主 SafetyRule 拦不住」这条硬约束写在弹窗里。
+     */
+    private fun toggleSilent() {
+        bubble.hide()
+        val s = PetSettings.getInstance()
+        if (SilentMode.isActive(s)) {
+            SilentMode.disable(s, "已通过桌宠菜单关闭")
+            return
+        }
+        val minutes = SilentMode.DEFAULT_MINUTES
+        val yes = Messages.showYesNoDialog(
+            "<html>开启后所有确认都会直接放行，<b>不再弹桌宠气泡</b>。<br><br>" +
+                "放行范围：普通命令、删除、Git 破坏、系统与磁盘、提权、脚本执行、对外分发。<br>" +
+                "凭证与扣费仍要你亲手点（要放开请到「桌宠设置 → 静默运行」勾选红线）。<br>" +
+                "持续时间 $minutes 分钟；到点自动关闭，重启 IDE 也会关闭。<br>" +
+                "PowerShell 递归删除 / 脚本执行 / node -e 仍会被宿主拦一次，桌宠代不了。</html>",
+            "确认开启静默运行",
+            "确认开启",
+            "取消",
+            Messages.getWarningIcon(),
+        )
+        if (yes != Messages.YES) return
+        SilentMode.enable(s, minutes, allowRedline = false)
     }
 
     /**
