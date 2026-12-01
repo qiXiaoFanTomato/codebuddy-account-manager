@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "dev.codebuddy.account"
-version = "0.50.6"
+version = "0.50.7"
 
 repositories {
     maven { url = uri("https://maven.aliyun.com/repository/public") }
