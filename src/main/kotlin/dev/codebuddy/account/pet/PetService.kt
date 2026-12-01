@@ -691,6 +691,8 @@ class PetService : Disposable {
      */
     private fun syncHookServer() {
         val settings = PetSettings.getInstance()
+        // 改写开关跟着设置走：hook 脚本是独立进程，只能读文件
+        CodeBuddyHookInstaller.writeRewriteConfig(settings.cbCommandRewrite)
         if (!settings.enabled || settings.cbApprovalMode != CbApprovalMode.HOOK) {
             stopHookServer()
             SwingUtilities.invokeLater { destroyBubble() }
@@ -822,24 +824,31 @@ class PetService : Disposable {
 
         // ② 宿主 SafetyRule 会在 hook 之外再拦一次（实测 `Safety rule triggered despite hook presence`），
         //    hook 返回 allow 也逃不掉它的原生三选一框。立刻让位、不阻塞脚本：
-        //    提示走日志通道，代点由页面注入（JCEF 卡）或 [HostConfirmWatcher]（Swing 原生框）
-        //    按危险档位处理。静默模式对这三类同样无效——这是宿主的硬约束。
+        //    这条确认交给 [ConfirmBroker] 统一裁决——由页面注入（JCEF 卡）或
+        //    [HostConfirmWatcher]（Swing 原生框）按危险档位到点代办。
+        //    这里**不再自己发提示**：以前一句「桌宠不代点」一闪而过，页面通道却会在 45 秒后
+        //    照样替主人点，两边说法互相矛盾，主人只能自己盯着。
         if (risk.hostSafety) {
+            val decision = ConfirmBroker.report(
+                ConfirmBroker.Signal(
+                    channel = ConfirmBroker.Channel.HOOK,
+                    project = ctx.project,
+                    workspace = ctx.workspace,
+                    sessionId = request.sessionId,
+                    tool = request.toolName,
+                    detail = request.detail,
+                    danger = !risk.normal,
+                    hostSafety = true,
+                    risk = risk.top.name,
+                )
+            )
             PetAuditLog.approval(
                 source = "hook", auto = false, kind = "hostSafety", via = "passthrough",
                 label = request.toolName, what = request.detail,
                 project = ctx.project, sessionId = request.sessionId,
                 danger = !risk.normal, risk = risk.top.name,
             )
-            // 让位本身不出声：日志可能整段断写、页面与原生框探测也可能都没覆盖到，
-            // 那种情况下主人只看到宿主的框一直挂着，不知道桌宠为什么不管，所以这里必须提示一次
-            PetNotifier.notify(
-                PetNotifier.Level.WARN,
-                "这类命令交给宿主安全规则，桌宠不代点",
-                "「${ctx.project}」${request.detail.take(60)}\n" +
-                    "请到 CodeBuddy 的「运行 / 跳过 / 拒绝」里自己选",
-                durationMs = 12_000,
-            )
+            CbEventCenter.notifyPendingConfirm(decision, ctx.where, request.detail)
             return ApprovalDecision.PASSTHROUGH
         }
 
@@ -1048,6 +1057,60 @@ class PetService : Disposable {
             approvalBubble?.dismissNotice()
         } catch (_: Exception) {
         }
+    }
+
+    /**
+     * 确认通道自检：回答「现在到底谁能处理确认」。
+     *
+     * 报告分三块：
+     * 1. 通道连通状态（页面注入 / 原生框探测 / hook 配置）；
+     * 2. 本进程可见的弹出窗口（类型 / 标题 / 按钮文案）——用来确认宿主那个
+     *    「运行 / 跳过 / 拒绝」是不是 Swing 窗口；
+     * 3. 页面里当前可见的确认类按钮——由页面侧一次性脚本回传，稍等一两秒才有。
+     *
+     * 结果同时写到 `~/.codebuddy/codebuddy-pet/confirm-selfcheck.txt`，主人贴给我即可排查。
+     */
+    fun runConfirmSelfCheck() {
+        // 先让页面报一次 DOM 诊断（结果异步回来，报告里先留占位）
+        try {
+            CbWebObserver.requestDomDiagnosis()
+        } catch (e: Exception) {
+            log.warn("页面诊断请求失败", e)
+        }
+        val settings = PetSettings.getInstance()
+        val stats = ConfirmBroker.todayStats()
+        val pending = ConfirmBroker.latestPending()
+        val windows = try {
+            HostConfirmWatcher.scanReport()
+        } catch (e: Exception) {
+            "（扫描弹出窗口失败：${e.message}）"
+        }
+        val lines = ArrayList<String>()
+        lines.add("处理方式：${settings.cbApprovalMode.label}")
+        lines.add("页面代点通道：${if (CbWebObserver.isConnected()) "已连接" else "未连接"}")
+        lines.add("原生框探测：${if (HostConfirmWatcher.isRunning()) "运行中" else "未运行"}")
+        lines.add("hook 配置：${if (CodeBuddyHookInstaller.isInstalled()) "已安装" else "未安装"}")
+        lines.add("今日：认出 ${stats.detected} 条 · 代点 ${stats.clicked} 条 · 漏掉 ${stats.missed} 条")
+        lines.add("当前挂着的确认：${pending?.let { "${it.action}｜${it.what.take(50)}" } ?: "无"}")
+        lines.add("页面按钮诊断：${CbEventCenter.domDiagnosis().ifBlank { "（异步回传中，稍后再看）" }}")
+        lines.add("本进程弹出窗口：\n$windows")
+        val report = lines.joinToString("\n")
+        try {
+            val file = CodeBuddyHookInstaller.dataDir().resolve("confirm-selfcheck.txt")
+            java.nio.file.Files.write(
+                file,
+                report.toByteArray(Charsets.UTF_8),
+            )
+            log.info("确认通道自检：\n$report")
+        } catch (e: Exception) {
+            log.warn("写自检报告失败", e)
+        }
+        PetNotifier.notify(
+            PetNotifier.Level.INFO,
+            "确认通道自检完成",
+            report,
+            durationMs = 20_000,
+        )
     }
 
     /** 气泡只能在 EDT 创建；重复调用返回同一个实例 */

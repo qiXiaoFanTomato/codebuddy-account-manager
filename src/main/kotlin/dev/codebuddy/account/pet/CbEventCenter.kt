@@ -549,6 +549,58 @@ object CbEventCenter {
     @Volatile
     private var lastAutoNoticeAt = 0L
 
+    /** 今日命令改写生效次数：日期 + 计数分开存，跨天归零 */
+    private const val REWRITE_DAY_KEY = "codebuddy.pet.rewriteDay"
+    private const val REWRITE_COUNT_KEY = "codebuddy.pet.rewriteCount"
+
+    @Volatile
+    private var rewriteDay: String = ""
+
+    @Volatile
+    private var rewriteCount: Int = 0
+
+    /**
+     * 宿主真的采纳了改写（自证来源：宿主日志里的 `hasModifiedInput=true`）。
+     *
+     * 只留痕不打扰主人：改写是主人自己开的开关，弹窗只会吵。
+     */
+    fun onHookRewriteApplied(keys: String, project: String, workspace: String) {
+        PetAuditLog.approval(
+            source = "hook", auto = true, kind = "rewrite", via = "hook",
+            label = "命令改写", what = keys, project = project, sessionId = "",
+            credit = false, danger = false,
+        )
+        val today = LocalDate.now().toString()
+        synchronized(this) {
+            rewriteCount = if (rewriteDay == today) rewriteCount + 1 else 1
+            rewriteDay = today
+            try {
+                val props = PropertiesComponent.getInstance()
+                props.setValue(REWRITE_DAY_KEY, rewriteDay)
+                props.setValue(REWRITE_COUNT_KEY, rewriteCount.toString())
+            } catch (t: Throwable) {
+                log.warn("保存改写次数失败", t)
+            }
+        }
+    }
+
+    /** 今日改写生效次数 */
+    fun rewritesToday(): Int {
+        if (rewriteDay != LocalDate.now().toString()) return 0
+        return rewriteCount
+    }
+
+    /** 最近一次页面 DOM 诊断的结果（页面里当前有哪些确认按钮），自检用 */
+    @Volatile
+    private var lastDomDiag: String = ""
+
+    @Volatile
+    private var lastDomDiagAt: Long = 0L
+
+    /** 最近一次页面 DOM 诊断结果；没有或过期返回空串 */
+    fun domDiagnosis(now: Long = System.currentTimeMillis()): String =
+        if (now - lastDomDiagAt <= 5 * 60_000L) lastDomDiag else ""
+
     init {
         loadLimits()
         loadAutoCount()
@@ -596,6 +648,14 @@ object CbEventCenter {
                 )
 
                 "phrase" -> onPhrase(e.str("status"))
+
+                // 自检时的一次性 DOM 诊断：把页面里当前有哪些确认按钮记下来
+                "diag" -> {
+                    if (e.str("kind") == "dom") {
+                        lastDomDiag = e.str("buttons")
+                        lastDomDiagAt = System.currentTimeMillis()
+                    }
+                }
             }
         } catch (t: Throwable) {
             log.warn("处理 CodeBuddy 页面事件失败", t)
@@ -635,6 +695,13 @@ object CbEventCenter {
             project = where, title = titleOf(ws), tool = "状态对账",
             what = "有确认在等，桌宠没认出具体文案", auto = false, danger = false, source = "log",
         )
+        // 走到这里说明三条通道都没认出这次确认：计入「漏掉」，主人一眼能看到今天漏了几次
+        val pending = ConfirmBroker.pendingFor(project, ws)
+        if (pending == null) {
+            ConfirmBroker.markMissed("", "状态对账：有确认在等但没有任何通道认出来")
+        } else {
+            ConfirmBroker.markMissed(pending.id, "状态对账：到点仍没人点掉")
+        }
         PetService.getInstance().showManualNotice(
             "有确认在等主人",
             where,
@@ -660,13 +727,19 @@ object CbEventCenter {
             label = "", what = dialogText.take(160), project = where, sessionId = "",
             credit = false, danger = true,
         )
-        PetService.getInstance().showManualNotice(
-            "宿主在等主人确认",
-            where,
-            dialogText.take(160),
-            "这是 CodeBuddy 自己弹的原生框「运行 / 跳过 / 拒绝」。危险档位不是「一直问」时，" +
-                "桌宠会按设定的秒数替主人点「运行」；设成「一直问」就只能自己点。",
+        // 原生框与页面卡、hook 是同一条确认：交给 Broker 统一裁决，
+        // 提示也走统一出口，主人看到的说法只有一套
+        val decision = ConfirmBroker.report(
+            ConfirmBroker.Signal(
+                channel = ConfirmBroker.Channel.DIALOG,
+                project = where,
+                tool = "原生确认框",
+                detail = dialogText.take(200),
+                danger = true,
+                hostSafety = true,
+            )
         )
+        notifyPendingConfirm(decision, where, dialogText.take(160))
         record("approval", "宿主在等主人确认", "「$where」原生确认框", false)
     }
 
@@ -677,6 +750,8 @@ object CbEventCenter {
      */
     fun onHostDialogAutoApprove(dialogText: String) {
         val where = activeWhere()
+        // 回执：这条待办已经有人点掉了，别再被别的通道补点一次
+        ConfirmBroker.pendingFor()?.let { ConfirmBroker.markClicked(it.id) }
         PetAuditLog.approval(
             source = "dialog", auto = true, kind = "hostDialog", via = "swing",
             label = "", what = dialogText.take(160), project = where, sessionId = "",
@@ -756,6 +831,25 @@ object CbEventCenter {
             source = source,
         )
         val settings = PetSettings.getInstance()
+        // 统一裁决：这条确认该不该代点、到什么时候代点，由 [ConfirmBroker] 说了算。
+        // 页面通道与日志通道都读同一份裁决，两边的说法与计时不再各算各的。
+        val decision = if (auto) {
+            // 已经点掉了：给对应的待办回执（今日代点计数仍走老口径）
+            ConfirmBroker.pendingFor(displayName, ws)?.also { ConfirmBroker.markClicked(it.id) }
+        } else {
+            ConfirmBroker.report(
+                ConfirmBroker.Signal(
+                    channel = if (source == "log") ConfirmBroker.Channel.LOG else ConfirmBroker.Channel.PAGE,
+                    project = displayName,
+                    workspace = ws,
+                    sessionId = sessionId,
+                    tool = label.ifBlank { "确认" },
+                    detail = what,
+                    danger = dangerous,
+                    credit = credit,
+                )
+            )
+        }
         // 扣费卡（积分 / 金额 / 余额）永远不代点；要不要提示由「扣费确认提示」开关决定，
         // 并跟随「权限提醒」总开关——总开关关掉时一律静默
         if (credit) {
@@ -769,19 +863,10 @@ object CbEventCenter {
         markConfirmNoticed(ws.ifBlank { displayName })
         // 等待确认的提示同样要标出项目与对话标题，多开时才认得出是哪一条
         val where = whereText(displayName, ws).ifBlank { displayName }
-        // 没有任何通道会替主人点（扣费、设置成「一直问」的普通 / 危险确认）：
-        // 一律弹**常驻只读卡**——写明为什么不代点，一直挂到主人自己点掉或宿主动作完成。
-        // 12 秒就消失的普通提示在这类场景等于没提醒，主人回来只看到命令还卡着。
-        //
-        // 宿主 [SafetyRule] 拦下的危险命令（日志通道的 `source=log, danger=true`）也走同一判定：
-        // 它同样是聊天面板里的一张确认卡，危险档位不是「一直问」时页面注入会到点补一次「运行」，
-        // 此时只发 12 秒提示；只有确实没人会点才弹常驻卡。
-        if (!auto && (credit || !willAutoApprove(settings, dangerous, source))) {
-            val (title, reason) = manualConfirmText(credit, dangerous, source)
-            // 日志通道的正文前缀是「危险命令：」，卡片标题已经说了，这里去掉避免重复
-            PetService.getInstance()
-                .showManualNotice(title, where, what.removePrefix("危险命令："), reason)
-            record("approval", title, "「$where」$what（桌宠不代点，等主人自己点）", auto)
+        if (!auto) {
+            // 没人会点 → 常驻只读卡；到点再点 → 12 秒提示 + 常驻卡（写明还有几秒）。
+            // 两者的文案都由 Broker 的裁决决定，页面通道与日志通道不会再各说各话。
+            notifyPendingConfirm(decision, where, what)
             return
         }
         val (level, title) = when {
@@ -801,41 +886,76 @@ object CbEventCenter {
     }
 
     /**
-     * 这一条确认还有没有通道会替主人点（直接放行或超时补刀）。
+     * 确认的统一提示出口：这条确认现在怎么办，主人一眼看明白。
      *
-     * 口径与 [CodeBuddyWatcher] 的 tick / [CbWebObserver] 保持一致：只有页面通道真的在用、
-     * 且对应策略不是「一直问」时才有人点。hook 通道的确认由气泡自己处理，不在这里重复提醒。
+     * - 不点：弹**常驻只读卡**，写清为什么不代点，一直挂到主人自己点掉或宿主动作完成；
+     * - 马上点：12 秒提示，主人看得见桌宠在替自己动手；
+     * - 到点再点：12 秒提示 + 常驻卡（写明还有几秒），主人回来还能看到「它会替我点」。
+     *
+     * 以前每条通道各发各的提示，hook 说「桌宠不代点」、页面通道 45 秒后又替主人点了，
+     * 两边说法互相矛盾；现在只有这一处出口。
      */
-    private fun willAutoApprove(settings: PetSettings, dangerous: Boolean, source: String): Boolean {
-        if (source == "hook") return true
-        // 静默：非红线一律有人代点；红线是否代点取决于主人是否勾了「放开红线」。
-        // 判断不了具体类别时用 dangerous 近似（页面通道的危险卡与红线卡高度重合）。
-        // 「不干预」下不算数：那种模式没有任何通道会代点。
-        if (SilentMode.isActive(settings) && settings.cbApprovalMode != CbApprovalMode.NONE) {
-            return !dangerous || settings.cbSilentAllowRedline
-        }
-        val mode = ApprovalChannel.effective(settings)
-        if (mode == CbApprovalMode.PAGE) {
-            return if (dangerous) {
-                settings.cbApprovalDanger != CbDangerPolicy.ASK
-            } else {
-                settings.cbApprovalNormal != CbNormalPolicy.ASK
+    fun notifyPendingConfirm(
+        decision: ConfirmBroker.Decision?,
+        where: String,
+        what: String,
+    ) {
+        val action = decision?.action ?: ConfirmBroker.Action.NONE
+        val danger = decision?.danger == true
+        val credit = decision?.credit == true
+        val hostSafety = decision?.hostSafety == true
+        // 同一确认被多个通道认出来时（hook 认到命令原文、页面认到卡片摘要），
+        // 只有第一个通道出声，后面的只更新常驻卡，避免两个提示叠在一起
+        val merged = decision?.merged == true
+        val body = what.removePrefix("危险命令：")
+        when (action) {
+            ConfirmBroker.Action.NONE -> {
+                val (title, reason) = manualConfirmText(credit, danger, hostSafety)
+                PetService.getInstance().showManualNotice(title, where, body, reason)
+                record("approval", title, "「$where」$what（桌宠不代点，等主人自己点）", false)
+            }
+
+            ConfirmBroker.Action.CLICK_NOW -> {
+                val content = "「$where」$body"
+                if (!merged) {
+                    PetNotifier.notify(
+                        PetNotifier.Level.INFO,
+                        "我马上替主人点「运行」",
+                        content,
+                        durationMs = 12_000,
+                    )
+                }
+                record("approval", "我马上替主人点「运行」", content, false)
+            }
+
+            ConfirmBroker.Action.CLICK_AT_DEADLINE -> {
+                val seconds = decision?.secondsLeft() ?: 0L
+                val content = "「$where」$body"
+                if (!merged) {
+                    PetNotifier.notify(
+                        PetNotifier.Level.WARN,
+                        "CodeBuddy 在等确认",
+                        "$content（${seconds} 秒后我替主人点「运行」）",
+                        durationMs = 12_000,
+                    )
+                }
+                PetService.getInstance().showManualNotice(
+                    "CodeBuddy 在等确认",
+                    where,
+                    body,
+                    "$seconds 秒后我会替主人点「运行」；要是没点成，这张卡会一直挂着提醒。",
+                )
+                record("approval", "CodeBuddy 在等确认", content, false)
             }
         }
-        // HOOK 模式下页面只做「普通确认」的兜底代点（宿主 Auto-run 关闭时会弹那张卡）：
-        // 普通确认要求普通档位是 ALLOW；危险卡里「自动放行」立即点、「问，超时放行」到点补刀，
-        // 只有「一直问」没有任何通道会点。宿主 SafetyRule 截下的危险命令同样落在页面代点里。
-        if (mode != CbApprovalMode.HOOK || !CbWebObserver.isConnected()) return false
-        if (settings.cbApprovalNormal != CbNormalPolicy.ALLOW) return false
-        return if (dangerous) settings.cbApprovalDanger != CbDangerPolicy.ASK else true
     }
 
     /** 必须主人亲手点的确认：卡片标题 + 为什么不代点 */
-    private fun manualConfirmText(credit: Boolean, dangerous: Boolean, source: String): Pair<String, String> = when {
+    private fun manualConfirmText(credit: Boolean, dangerous: Boolean, hostSafety: Boolean): Pair<String, String> = when {
         credit -> "有扣费确认在等主人点头" to
             "这笔确认会扣积分 / 金额，桌宠从不代点；请自己核对后再点「确认」，点完这张卡自动收起。"
         // 宿主 [SafetyRule] 在 hook 之外独立判定，hook 返回 allow 也豁免不了
-        dangerous && source == "log" -> "宿主安全规则在等主人确认" to
+        hostSafety -> "宿主安全规则在等主人确认" to
             "这类命令由 CodeBuddy 自己的安全规则拦截，桌宠点「允许」也豁免不了，所以我不替你点。" +
                 "请到 CodeBuddy 的「运行 / 跳过 / 拒绝」里自己选；选完这张卡自动收起。"
         dangerous -> "有危险命令在等主人点头" to

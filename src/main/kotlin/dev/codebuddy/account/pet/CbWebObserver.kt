@@ -178,6 +178,19 @@ object CbWebObserver {
         }
     }
 
+    /**
+     * 自检用：让页面把当前可见的确认类按钮文案报上来。
+     *
+     * 用来回答一个一直没钉死的问题——宿主的「运行 / 跳过 / 拒绝」到底是聊天面板里的
+     * 一张卡（JCEF，页面通道点得到），还是独立弹出的原生框（Swing，原生框通道点得到）。
+     * 报上来的按钮文案走同一条 `window.name` 事件队列，由 [CbEventCenter] 收下。
+     */
+    fun requestDomDiagnosis() {
+        for (browser in CodeBuddyApprover.browsers()) {
+            CodeBuddyApprover.inject(browser, DOM_DIAG_JS)
+        }
+    }
+
     // ---------------------------------------------------------------
     // 轮询
     // ---------------------------------------------------------------
@@ -247,6 +260,12 @@ object CbWebObserver {
                     0L
                 },
             )
+            // 统一截止时刻：由 [ConfirmBroker] 给出（绝对毫秒，跨进程共享）。
+            // 页面注入在「弹框的那个 IDE 进程」里跑，hook 回调在持宠进程里跑，
+            // 两边各算各的 45 秒会差出几十秒；改成读同一个绝对时刻，计时才一致。
+            val pending = ConfirmBroker.pendingFor()
+            addProperty("confirmDeadlineAt", pending?.deadline ?: 0L)
+            addProperty("confirmAction", pending?.action?.name ?: ConfirmBroker.Action.NONE.name)
             // 静默标记：脚本据此跳过 blocked 正则（凭证外发也放行）
             addProperty("silent", silent)
             // 静默但保留红线时，扣费卡仍然整卡跳过
@@ -311,6 +330,16 @@ object CbWebObserver {
         }
         // 观察功能开着却一个面板都找不到：留一条限频诊断，便于版本升级后定位承载位置
         if (panels.isEmpty() && observeApproval) CodeBuddyApprover.logMissingPanel()
+        // 到点仍没人点掉的确认：计「漏掉」并弹常驻卡。
+        // 这一步不依赖宿主日志——日志会整段断写，页面通道每个进程都在跑，巡检因此更可靠。
+        for (missed in ConfirmBroker.sweep()) {
+            PetService.getInstance().showManualNotice(
+                "有确认没点成，请手动点",
+                missed.project.ifBlank { "当前项目" },
+                missed.what.take(160),
+                "CodeBuddy 还在等这条确认，桌宠到点也没能替主人点「运行」；请到 CodeBuddy 里自己选。",
+            )
+        }
         // 脚本投递成功但迟迟没有回传：注入没执行或回传通道读不到，打日志区分
         if (lastHeartbeat == 0L && firstInjectAt > 0L && now - firstInjectAt > 15_000L) {
             panels.firstOrNull()?.let { logNoHeartbeat(it.browser) }
@@ -447,6 +476,8 @@ object CbWebObserver {
                     0
                 }
                 lastStoreAt = if (store > 0) System.currentTimeMillis() else 0L
+                // 诊断事件也交给事件中心：自检时的一次性 DOM 诊断走这条路
+                CbEventCenter.onWebEvent(event.toString())
                 continue
             }
             CbEventCenter.onWebEvent(event.toString())
@@ -472,6 +503,26 @@ object CbWebObserver {
     // ---------------------------------------------------------------
     // 注入脚本
     // ---------------------------------------------------------------
+
+    /** 自检：把页面里当前可见的确认类按钮文案报上来 */
+    private val DOM_DIAG_JS: String = """
+        (function () {
+          try {
+            var out = [];
+            var nodes = document.querySelectorAll('button,[role="button"],a[role="button"],div[role="button"]');
+            for (var i = 0; i < nodes.length && out.length < 40; i++) {
+              var t = String(nodes[i].textContent || '').replace(/\s+/g, ' ').trim();
+              if (!t) continue;
+              if (/运行|允许|同意|跳过|拒绝|取消|危险|确认|执行/.test(t)) out.push(t.slice(0, 24));
+            }
+            if (window.__cbPet && window.__cbPet.emit) {
+              window.__cbPet.emit('diag', 'dom|' + Date.now(), {
+                kind: 'dom', buttons: out.join(' / ').slice(0, 400)
+              });
+            }
+          } catch (e) {}
+        })();
+    """.trimIndent()
 
     /** 一次性点「继续 / 重试」：日志通道判定异常中断后的补刀 */
     private val CONTINUE_JS: String = """
@@ -510,16 +561,19 @@ object CbWebObserver {
           // 否则 flush 不带速率段，实时读数永远出不来。旧脚本的定时器会继续跑，
           // 但它写的报文没有速率段，上层按「读不到速率」处理，不会算错；
           // 两边事件重复的部分由 [CbEventCenter] 的去重表挡住，页面刷新后只剩新脚本。
-          // ver 5：危险卡「超时放行」。改逻辑必须升版本号，否则页面里已注入的 v4 会直接 return，
+          // ver 6：危险卡「超时放行」改用 [ConfirmBroker] 给的**绝对截止时刻**。
+          // 页面注入跑在弹框的那个 IDE 进程里，hook 回调跑在持宠进程里，
+          // 两边各算各的 45 秒会差几十秒；统一读一个绝对时刻，计时才一致。
+          // 改逻辑必须升版本号，否则页面里已注入的旧脚本会直接 return，
           // 运行中的面板永远拿不到新脚本，只能等页面刷新。
-          if (W.__cbPet && W.__cbPet.alive && W.__cbPet.ver === 5) {
+          if (W.__cbPet && W.__cbPet.alive && W.__cbPet.ver === 6) {
             W.__cbPet.cfg = W.__cbPetCfg || {};
             return;
           }
           var boot = String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8);
           var seq = 0, queue = [], cfg = W.__cbPetCfg || {}, pending = 0;
           var PREFIX = 'CBPET1|';
-          var api = { alive: true, cfg: cfg, ver: 5 };
+          var api = { alive: true, cfg: cfg, ver: 6 };
           W.__cbPet = api;
 
           var APPROVE_ONCE = /^(允许|允许一次|允许访问|运行|确认执行|批准|同意|确认允许|Allow|Allow once|Run|Yes)${'$'}/i;
@@ -698,27 +752,37 @@ object CbWebObserver {
             var hit = /(包含危险命令[^。？?]*[。？?]?|是否[^。？?]{0,40}[。？?]?|检测到[^。？?]{0,40})/.exec(ctx);
             return (hit ? hit[1] : ctx).slice(0, 70) || '一个操作需要确认';
           }
-          // 危险卡的「超时放行」。宿主 SafetyRule 拦下的命令（Remove-Item -Force 等）
+          // 确认卡的「到点补刀」。宿主 SafetyRule 拦下的命令（Remove-Item -Force 等）
           // 既不触发 hook 回调，也不在 hookFallback 的普通卡范围内：宿主在自己的
           // TerminalExecutor 里就把它截住了（日志原文 despite hook presence）。
           // 这种卡只能靠页面注入自己计时，到点补一次「运行」，否则主人不点就一直卡着。
-          // 只在危险档位为「问，超时放行」时生效（cfg.dangerAutoAfterMs > 0）。
-          function approveDangerLater(found) {
+          // 截止时刻统一取 [ConfirmBroker] 的绝对时刻（cfg.confirmDeadlineAt），
+          // 拿不到时才退回本地相对计时（cfg.dangerAutoAfterMs）。
+          function approveLater(found, danger) {
             try {
               var c = api.cfg || {};
               var waitMs = Number(c.dangerAutoAfterMs || 0);
-              if (!(waitMs > 0)) return;
-              // 只补刀首次扫描就判定为危险卡、且不是扣费 / 凭证外发的那些
-              if (found.box.getAttribute('data-cb-pet-danger') !== '1') return;
+              // 绝对截止时刻优先：Broker 给出的是「确认被认出的时刻 + 超时秒数」，
+              // 跨进程一致；拿不到（没有 pending 或旧版本脚本）才退回本地相对计时
+              var deadline = Number(c.confirmDeadlineAt || 0);
+              var action = String(c.confirmAction || 'NONE');
+              // 只有 Broker 裁到「到点再点」才补刀；普通档「问，超时放行」也走这里
+              if (action !== 'CLICK_AT_DEADLINE' && !(danger && waitMs > 0)) return;
+              // 危险卡只补刀首次扫描就判定为危险卡、且不是扣费 / 凭证外发的那些
+              if (danger && found.box.getAttribute('data-cb-pet-danger') !== '1') return;
               if (found.box.getAttribute('data-cb-pet-auto')) return;
               var since = Number(found.box.getAttribute('data-cb-pet-ask-at') || 0);
-              if (!since || Date.now() - since < waitMs) return;
+              if (deadline > 0) {
+                if (Date.now() < deadline) return;
+              } else {
+                if (!danger || !since || Date.now() - since < waitMs) return;
+              }
               var target = pickTarget(found.list);
               if (!target) return;
               found.box.setAttribute('data-cb-pet-auto', '1');
               try { target.el.click(); } catch (e) { return; }
               emit('approval', 'timeout|' + found.ctx.slice(0, 90), {
-                what: describe(found.ctx), danger: true, kind: target.kind, via: 'timeout',
+                what: describe(found.ctx), danger: danger, kind: target.kind, via: 'timeout',
                 label: txt(target.el).slice(0, 20), credit: false,
                 sessionId: sessionIdOf(found.box), auto: true, blocked: false
               });
@@ -803,9 +867,9 @@ object CbWebObserver {
                 if (!visible(btn)) continue;
                 var found = decisionBox(btn);
                 if (!found) continue;
-                // 已经报告过的卡不再重复 emit，但危险卡的超时补刀要继续盯着这张卡
+                // 已经报告过的卡不再重复 emit，但「到点补刀」要继续盯着这张卡
                 if (found.box.getAttribute('data-cb-pet-ask')) {
-                  approveDangerLater(found);
+                  approveLater(found, found.box.getAttribute('data-cb-pet-danger') === '1');
                   continue;
                 }
                 var target = pickTarget(found.list);

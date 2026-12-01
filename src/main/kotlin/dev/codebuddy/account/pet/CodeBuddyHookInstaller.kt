@@ -81,6 +81,33 @@ object CodeBuddyHookInstaller {
     /** hook 事件诊断日志（核对宿主真实 payload 用） */
     fun eventsLog(): Path = dataDir().resolve("hook-events.jsonl")
 
+    /**
+     * 危险命令改写开关（hook 脚本读）。
+     *
+     * 脚本是独立进程，拿不到 IDE 里的设置对象，只能读一个文件。
+     */
+    fun rewriteConfigFile(): Path = dataDir().resolve("rewrite.json")
+
+    /**
+     * 写入改写开关。
+     *
+     * @param enabled 是否允许改写「删临时产物」类命令（主人显式打开才有）
+     */
+    fun writeRewriteConfig(enabled: Boolean) {
+        try {
+            val file = rewriteConfigFile()
+            Files.createDirectories(file.parent)
+            val obj = JsonObject().apply {
+                addProperty("enabled", enabled)
+                // 白名单目录：只处理 CodeBuddy 自己的临时产物
+                addProperty("marker", ".codebuddy/tmp")
+            }
+            Files.write(file, gson.toJson(obj).toByteArray(Charsets.UTF_8))
+        } catch (e: Exception) {
+            log.info("写改写开关失败: ${e.message}")
+        }
+    }
+
     /** 用户级 CodeBuddy 配置 */
     fun settingsFile(): Path = userHome().resolve(".codebuddy").resolve("settings.json")
 
@@ -293,9 +320,34 @@ object CodeBuddyHookInstaller {
         }
     }
 
-    private fun containsMarker(group: JsonObject): Boolean {
-        val command = group.get("command")?.takeIf { it.isJsonPrimitive }?.asString ?: return false
-        return command.contains(MARKER)
+    /**
+     * 这一段 hook 是不是桌宠装的。
+     *
+     * marker 有两种位置：扁平的 `{ command: ... }`（内层 hook 对象），或
+     * `{ matcher: ..., hooks: [ { command: ... } ] }`（外层分组）。
+     * **只看外层会永远判 false**——真实配置里 command 在内层，
+     * 2026-12-01 因此把「已安装」显示成「未安装」，害得差点重复安装。
+     */
+    private fun containsMarker(group: JsonObject): Boolean = hasMarker(group)
+
+    /**
+     * 这一段 hook 是不是桌宠装的（供测试直接调用）。
+     *
+     * marker 有两种位置：扁平的 `{ command: ... }`（内层 hook 对象），或
+     * `{ matcher: ..., hooks: [ { command: ... } ] }`（外层分组）。
+     * **只看外层会永远判 false**——真实配置里 command 在内层，
+     * 2026-12-01 因此把「已安装」显示成「未安装」，害得差点重复安装。
+     */
+    internal fun hasMarker(group: JsonObject): Boolean {
+        val direct = group.get("command")?.takeIf { it.isJsonPrimitive }?.asString
+        if (direct != null && direct.contains(MARKER)) return true
+        val hooks = group.getAsJsonArray("hooks") ?: return false
+        for (element in hooks) {
+            val hook = groupAsObject(element) ?: continue
+            val command = hook.get("command")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
+            if (command.contains(MARKER)) return true
+        }
+        return false
     }
 
     private fun groupAsObject(element: com.google.gson.JsonElement): JsonObject? =

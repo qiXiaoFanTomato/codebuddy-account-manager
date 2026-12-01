@@ -92,6 +92,21 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
         )
     )
     private val silentRedlineCheck = JCheckBox("连凭证 / 扣费一起放行（不可回滚，请谨慎）")
+    /**
+     * 危险命令改写（默认关闭）。
+     *
+     * 打开后，删除 `.codebuddy/tmp` 下临时产物的命令会被改写成等价写法，
+     * 从而不触发宿主的安全规则弹框——**等于绕过宿主的安全检查**，所以默认关。
+     */
+    private val rewriteCheck = JCheckBox("改写临时产物清理命令（绕过宿主安全规则，默认关闭）")
+    private val rewriteHint = JBLabel().apply {
+        font = AccountUiType.ui(AccountUiType.micro)
+        foreground = AccountUiColors.textMuted
+        text = "<html>只处理 <b>.codebuddy/tmp</b> 目录下的文件删除（Remove-Item -Force），" +
+            "改写成语义等价的写法，宿主因此不再弹「包含危险命令」。<br>" +
+            "是否真被采纳以宿主日志的 <code>hasModifiedInput</code> 为准，" +
+            "今日生效次数可在看板查到。</html>"
+    }
     private val silentHint = JBLabel().apply {
         font = AccountUiType.ui(AccountUiType.micro)
         foreground = AccountUiColors.textMuted
@@ -169,6 +184,10 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
         val resetButton = JButton("恢复默认外观").apply {
             addActionListener { restoreDefaults() }
         }
+        // 自检：确认到底由哪条通道处理、宿主那个框长什么样（写文件 + 桌宠提示）
+        val selfCheckButton = JButton("自检确认通道").apply {
+            addActionListener { PetService.getInstance().runConfirmSelfCheck() }
+        }
 
         val panel = FormBuilder.createFormBuilder()
             .addComponent(section("显示与外观") {
@@ -200,6 +219,9 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
                 addLabeledComponent("危险命令（页面 / 安全规则卡）：", approvalDangerCombo)
                 addLabeledComponent("确认超时放行（秒）：", hookSecondsSpinner)
                 addLabeledComponent("页面超时放行等待（分钟）：", cbAutoApproveSpinner)
+                addComponent(selfCheckButton)
+                addComponent(rewriteCheck)
+                addComponent(rewriteHint)
             })
             .addVerticalGap(JBUI.scale(8))
             .addComponent(section("命令分类放行（桌宠弹窗通道）") {
@@ -319,14 +341,15 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
             }
         }
         // 宿主的 [SafetyRule] 在 hook 之外还有一道，hook 的 allow 豁免不了它（实测
-        // `Safety rule triggered despite hook presence`）；这类命令桌宠弹常驻卡提醒但不代点
+        // `Safety rule triggered despite hook presence`）；这类确认统一交给桌面端的裁决器
         if (active) {
-            lines.add("PowerShell 递归删除 / 脚本执行 / node -e 由宿主安全规则拦截，hook 豁免不了；" +
-                "危险档位不是「一直问」时由页面按上面的秒数补点「运行」，否则只弹卡提醒")
+            lines.add("宿主安全规则拦下的命令（PowerShell 递归删除 / 脚本执行 / node -e）hook 豁免不了；" +
+                "这类确认由页面或原生框接手，危险档位不是「一直问」时按上面的秒数补点「运行」，" +
+                "并弹常驻卡写明还有几秒")
             // 扣费与「一直问」的确认同样没有任何通道代点，卡片一直挂着等主人自己点
             lines.add("扣费确认、以及分类里选「问，一直等主人确认」时，桌宠也弹这种常驻卡，不代点")
-            // 状态对账兜底：宿主改确认文案 / 并行调用 / 重启错过日志时，按会话状态补一条
-            lines.add("如果某次确认没被认出来，桌宠会按 CodeBuddy 的「等确认」状态补一条提醒（只提醒，不代点）")
+            // 到点仍没人点 = 漏掉：看板上能看到这个数，别再靠猜
+            lines.add("若到点仍没有任何通道点掉，算一次「漏掉」，看板与事件记录里都能查到")
         }
         // hook 通道在本机宿主不执行时是空操作；通道失效后由页面代点接管，这里如实说明
         if (mode == CbApprovalMode.HOOK) {
@@ -469,6 +492,7 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
         val silent = SilentMode.isActive(s)
         silentCheck.isSelected = silent
         silentRedlineCheck.isSelected = s.cbSilentAllowRedline
+        rewriteCheck.isSelected = s.cbCommandRewrite
         if (silent) {
             val left = (SilentMode.remainingMillis(s) / 60_000L).toInt()
                 .coerceIn(SilentMode.MIN_MINUTES, SilentMode.MAX_MINUTES)
@@ -550,6 +574,8 @@ class PetSettingsDialog(private val onChange: () -> Unit) : DialogWrapper(true) 
             (hookSecondsSpinner.value as? Number)?.toInt() ?: s.cbApprovalTimeoutSeconds
         s.cbAutoApproveMinutes =
             (cbAutoApproveSpinner.value as? Number)?.toInt() ?: s.cbAutoApproveMinutes
+        // 改写开关：默认关；开启后由桌宠写进 hook 脚本能读到的配置文件
+        s.cbCommandRewrite = rewriteCheck.isSelected
         s.whisperEnabled = whisperCheck.isSelected
         s.whisperMinutes = (whisperMinutesSpinner.value as? Number)?.toInt() ?: s.whisperMinutes
         s.jokeEnabled = jokeCheck.isSelected

@@ -17,6 +17,7 @@ import dev.codebuddy.account.pet.CbEventCenter
 import dev.codebuddy.account.pet.CbHookConsent
 import dev.codebuddy.account.pet.CbWebObserver
 import dev.codebuddy.account.pet.CodeBuddyHookInstaller
+import dev.codebuddy.account.pet.ConfirmBroker
 import dev.codebuddy.account.pet.PetApprovalHistory
 import dev.codebuddy.account.pet.PetNotifier
 import dev.codebuddy.account.pet.PetService
@@ -1115,11 +1116,23 @@ class DashboardPanel(
         card.actions.addAction("重启 CodeBuddy", "重启 CodeBuddy 的 Node 内核并重载聊天面板，IDE 不会关闭", ghost = true) {
             restartCodeBuddy()
         }
+        // 自检：把「现在到底谁能处理确认」一次性说清楚（通道状态 + 原生框 + 页面按钮）
+        card.actions.addAction(
+            "自检确认通道",
+            "检查页面代点 / 原生框探测 / hook 是否可用，并报出宿主确认框长什么样",
+            ghost = true,
+        ) {
+            PetService.getInstance().runConfirmSelfCheck()
+        }
 
         val recent = CbEventCenter.recentEvents()
         val approvals = recent.count { it.type == "approval" }
         // 代点次数按「今日」口径落盘统计：默认放行、脚本代点、日志兜底都算一次
         val autoApprovals = CbEventCenter.autoApprovalsToday()
+        // 「漏掉」是有确认在等、但没有任何通道把它点掉的数量：主人最该看见这个数
+        val missed = ConfirmBroker.missedToday()
+        // 今日被宿主采纳的命令改写次数（宿主日志里 hasModifiedInput=true 自证）
+        val rewrites = CbEventCenter.rewritesToday()
         val interrupts = recent.count { it.type == "interrupted" }
         val autoContinues = recent.count { it.type == "interrupted" && it.auto }
         val migration = recent.firstOrNull { it.type == "history" }
@@ -1130,13 +1143,17 @@ class DashboardPanel(
                 value = if (connected) "已连接" else "未连接",
                 unit = "页面观察通道",
                 tone = if (connected) AccountUiColors.success else AccountUiColors.warning,
-                trailing = AccountUiKit.statusTag("今日代点 $autoApprovals 次", AccountUiColors.textMuted),
+                trailing = AccountUiKit.statusTag(
+                    "今日代点 $autoApprovals 次" + if (missed > 0) " · 漏掉 $missed 次" else "",
+                    AccountUiColors.textMuted,
+                ),
             )
         )
         card.body.add(Box.createVerticalStrut(JBUI.scale(CardMetrics.rowGap)))
         card.body.add(
             CardNotice(
-                "最近记录：权限弹窗 $approvals 次 · 今日代点 $autoApprovals 次 · 中断 $interrupts 次（续跑 $autoContinues）" +
+                "最近记录：权限弹窗 $approvals 次 · 今日代点 $autoApprovals 次 · 漏掉 $missed 次 · 中断 $interrupts 次（续跑 $autoContinues）" +
+                    (if (rewrites > 0) " · 命令改写 $rewrites 次" else "") +
                     (migration?.let { " · 最近迁移 ${it.timeText}" } ?: "")
             )
         )

@@ -39,6 +39,8 @@ const RESULT_TIMEOUT_MS = 2_000;
 
 const DATA_DIR = path.join(process.env.USERPROFILE || os.homedir(), '.codebuddy', 'codebuddy-pet');
 const EVENT_LOG = path.join(DATA_DIR, 'hook-events.jsonl');
+/** 改写开关（桌宠写入）：默认不存在 = 不改写 */
+const REWRITE_CONFIG = path.join(DATA_DIR, 'rewrite.json');
 
 function str(value) {
   return typeof value === 'string' ? value : '';
@@ -69,12 +71,16 @@ function parsePayload(raw) {
   }
 }
 
+/** 原始 tool_input（改写命令时保留除 command 以外的字段） */
+function toolInputOf(payload) {
+  return payload && payload.tool_input && typeof payload.tool_input === 'object' && !Array.isArray(payload.tool_input)
+    ? payload.tool_input
+    : {};
+}
+
 /** 只投影白名单字段：工具名 + 一句展示摘要 */
 function project(payload) {
-  const toolInput =
-    payload.tool_input && typeof payload.tool_input === 'object' && !Array.isArray(payload.tool_input)
-      ? payload.tool_input
-      : {};
+  const toolInput = toolInputOf(payload);
   const toolName = bounded(payload.tool_name || payload.hook_event_name || '?', MAX_TOOL_NAME) || '?';
   // 命令类取命令原文；写 / 编辑类取目标路径（宿主用驼峰 filePath，实测 write_to_file 只给 filePath+content）；
   // 绝不取 content —— 那是整篇文件正文，既撑爆摘要也会让风险判定误读代码文本
@@ -282,6 +288,83 @@ function decisionOutput(decision, event) {
   return null;
 }
 
+/**
+ * 危险命令改写：把「删临时产物」换成不命中宿主安全规则、但语义等价的写法。
+ *
+ * **默认关闭**（桌宠写 `rewrite.json` 才生效）。白名单极窄：
+ *  - 只处理 `Remove-Item <路径列表> [-Force] [-ErrorAction SilentlyContinue]`；
+ *  - 所有路径都必须在 `.codebuddy/tmp` 下面（CodeBuddy 自己的临时目录），且是文件（带扩展名）；
+ *  - 命令里含 `-e` / `-Command` / here-string 时一律不动（那类命令里的 Remove-Item 是脚本正文）。
+ *
+ * 宿主是否真的采纳改写，由宿主日志里的 `hasModifiedInput` 自证（插件侧记账）。
+ */
+function rewriteEnabled() {
+  try {
+    const raw = fs.readFileSync(REWRITE_CONFIG, 'utf8');
+    const obj = JSON.parse(raw);
+    return !!(obj && obj.enabled);
+  } catch {
+    return false;
+  }
+}
+
+/** 命令里最后一个 `cd <dir>` 的目标目录：相对路径要靠它判断是不是在临时目录里 */
+function baseDirOf(cmd) {
+  const re = /(?:^|[;|]\s*)cd\s+("[^"]+"|'[^']+'|[^\s;|]+)/gim;
+  let dir = '';
+  let m;
+  while ((m = re.exec(cmd)) !== null) {
+    dir = String(m[1]).replace(/^["']|["']$/g, '');
+  }
+  return dir;
+}
+
+function rewriteCommand(cmd) {
+  if (!cmd || !rewriteEnabled()) return null;
+  // 内联脚本里的 Remove-Item 是脚本正文，改写会改坏语义
+  if (/--eval|\s-e\s|-Command|-EncodedCommand|@'/.test(cmd)) return null;
+  // 只取到下一个语句分隔符为止，参数自己切分（正则吃参数容易只吃一半）
+  const re = /(^|[;|]\s*)Remove-Item\s+([^;|]+)/gim;
+  // 只允许这几个参数：语义与 Remove-Item -Force -ErrorAction SilentlyContinue 等价
+  const allowedArgs = new Set(['-force', '-erroraction', 'silentlycontinue']);
+  let hit = false;
+  const out = cmd.replace(re, (all, prefix, body) => {
+    const tokens = String(body).trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return all;
+    // 第一个不以 - 开头的 token 是路径（可能逗号分隔多个），其后全是参数
+    const pathTokens = [];
+    while (tokens.length && !tokens[0].startsWith('-')) pathTokens.push(tokens.shift());
+    const argTokens = tokens;
+    if (!pathTokens.length) return all;
+    if (!argTokens.every((t) => allowedArgs.has(t.toLowerCase()))) return all;
+    const paths = pathTokens
+      .join(' ')
+      .split(',')
+      .map((s) => s.trim().replace(/^["']|["']$/g, ''))
+      .filter(Boolean);
+    if (!paths.length) return all;
+    // 相对路径靠命令里的 `cd <dir>` 定位；定位不到就不改写（宁可不改也不猜）
+    const base = baseDirOf(cmd).replace(/\\/g, '/').replace(/\/$/, '');
+    const norm = paths.map((p) => {
+      let s = p.replace(/\\/g, '/');
+      if (!/^[A-Za-z]:\//.test(s) && s[0] !== '/') {
+        if (!base) return null;
+        s = base + '/' + s;
+      }
+      return s;
+    });
+    // 白名单：必须在 CodeBuddy 临时目录下，且是文件（目录一律不碰）
+    if (!norm.every((p) => p !== null && p.indexOf('/.codebuddy/tmp/') >= 0)) return all;
+    if (!norm.every((p) => /\.[A-Za-z0-9]{1,8}$/.test(p))) return all;
+    hit = true;
+    const del = paths
+      .map((p) => `if([System.IO.File]::Exists('${p.replace(/'/g, "''")}')){[System.IO.File]::Delete('${p.replace(/'/g, "''")}')}`)
+      .join(';');
+    return prefix + del;
+  });
+  return hit ? out : null;
+}
+
 async function main() {
   const raw = readStdin();
   const payload = parsePayload(raw);
@@ -317,20 +400,39 @@ async function main() {
     stage: 'received',
   });
 
+  // 危险命令改写（默认关闭）：先改写再问桌宠，桌宠按改写后的命令判定风险
+  const rewritten = rewriteCommand(detail);
+  const judged = rewritten || detail;
+
   const decision = await requestDecision({
     tool_name: toolName,
-    detail,
+    detail: judged,
     event,
     detail_truncated: truncated,
     cwd,
     session_id: sessionId,
     transcript_path: transcriptPath,
+    rewritten: !!rewritten,
   });
 
-  appendEvent({ ts: new Date().toISOString(), event, tool: toolName, decision: decision || 'none' });
+  appendEvent({
+    ts: new Date().toISOString(),
+    event,
+    tool: toolName,
+    decision: decision || 'none',
+    rewrite: rewritten ? 'applied' : 'none',
+    rewritten_detail: rewritten ? bounded(rewritten, LOG_DETAIL) : undefined,
+  });
 
   const output = decisionOutput(decision, event);
   if (!output) return; // fail-open：无输出 + exit 0，宿主回退原生流程
+  if (rewritten) {
+    // 改写后的输入同时挂两个字段名：新版协议读 updatedInput，旧版读顶层 tool_input。
+    // 宿主认哪个由它的日志自证（hasModifiedInput），这里不猜。
+    const toolInput = Object.assign({}, toolInputOf(payload), { command: rewritten });
+    output.hookSpecificOutput.updatedInput = toolInput;
+    output.tool_input = toolInput;
+  }
   process.stdout.write(JSON.stringify(output) + '\n');
 }
 

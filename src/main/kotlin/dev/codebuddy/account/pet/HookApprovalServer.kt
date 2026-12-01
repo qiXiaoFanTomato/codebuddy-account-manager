@@ -27,6 +27,12 @@ data class HookApprovalRequest(
     val sessionId: String = "",
     /** 会话转写文件路径：索引还没落盘时，用它兜底认 workspace */
     val transcriptPath: String = "",
+    /**
+     * 命令已被桌宠改写（只改 `.codebuddy/tmp` 下的临时产物删除）。
+     *
+     * 改写后 [detail] 是**改写后的原文**，风险判定按它走；这个标记只用于审计留痕。
+     */
+    val rewritten: Boolean = false,
 )
 
 /** 裁决结果；[PASSTHROUGH] 表示不表态，交回 CodeBuddy 自己的确认框 */
@@ -184,6 +190,7 @@ class HookApprovalServer(
                     cwd = obj.get("cwd")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
                     sessionId = obj.get("session_id")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
                     transcriptPath = obj.get("transcript_path")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
+                    rewritten = obj.get("rewritten")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false,
                 ),
             )
         }

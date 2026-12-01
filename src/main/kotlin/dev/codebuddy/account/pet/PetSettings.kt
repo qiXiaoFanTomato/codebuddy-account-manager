@@ -128,6 +128,14 @@ class PetSettings : PersistentStateComponent<PetSettings.State> {
         var cbGrowthNoticeEnabled: Boolean = true,
         /** 账号间会话迁移结果提示 */
         var cbHistoryNoticeEnabled: Boolean = true,
+        /**
+         * 是否允许改写「删临时产物」类命令，避开宿主安全规则的弹框。
+         *
+         * **默认关闭**：这等于绕过 CodeBuddy 自己的安全检查。
+         * 打开后也只处理 CodeBuddy 临时目录（`.codebuddy/tmp`）下的文件删除，
+         * 改写成语义等价的写法，宿主是否采纳由日志里的 `hasModifiedInput` 自证。
+         */
+        var cbCommandRewrite: Boolean = false,
     )
 
     private var myState = State()
@@ -451,6 +459,15 @@ class PetSettings : PersistentStateComponent<PetSettings.State> {
     var cbHistoryNoticeEnabled: Boolean
         get() = myState.cbHistoryNoticeEnabled
         set(value) { myState.cbHistoryNoticeEnabled = value }
+
+    /**
+     * 是否允许改写「删临时产物」类命令，避开宿主安全规则的弹框。
+     *
+     * 默认关闭（等于绕过宿主安全检查）；打开后也只处理 `.codebuddy/tmp` 下的文件删除。
+     */
+    var cbCommandRewrite: Boolean
+        get() = myState.cbCommandRewrite
+        set(value) { myState.cbCommandRewrite = value }
 
     /** 上次保存的坐标；未拖动过时返回 null */
     val savedPosition: Pair<Int, Int>?

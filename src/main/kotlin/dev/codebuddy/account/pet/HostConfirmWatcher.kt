@@ -37,6 +37,12 @@ object HostConfirmWatcher {
     /** 反向词：文本里带这些的按钮一律不点（防止白名单误命中「取消运行」之类） */
     private val REJECT = Regex("跳过|拒绝|取消|Skip|Deny|Cancel", RegexOption.IGNORE_CASE)
 
+    /** 结构化识别：同意侧按钮文案（不依赖整句匹配） */
+    private val APPROVE_HINT = Regex("运行|允许|同意|继续|执行|Run|Allow|Yes|Continue", RegexOption.IGNORE_CASE)
+
+    /** 结构化识别：拒绝侧按钮文案 */
+    private val REJECT_HINT = Regex("跳过|拒绝|取消|Skip|Deny|Cancel", RegexOption.IGNORE_CASE)
+
     /** 轮询间隔：只在 EDT 里扫对话框，1 秒足够且开销可忽略 */
     private const val INTERVAL_MS = 1_000
 
@@ -68,6 +74,26 @@ object HostConfirmWatcher {
         timer?.stop()
         timer = null
         reset()
+    }
+
+    /** 探测是否在跑（自检用） */
+    fun isRunning(): Boolean = timer != null
+
+    /**
+     * 自检报告：当前进程里所有可见的非主窗口（类型 / 标题 / 按钮）。
+     *
+     * 用来确认宿主那个「运行 / 跳过 / 拒绝」到底是不是 Swing 窗口——
+     * 账本里 `source=dialog` 一条都没有，就是因为不知道它长什么样、住在哪棵窗口树里。
+     */
+    fun scanReport(): String {
+        val lines = ArrayList<String>()
+        for (w in Window.getWindows()) {
+            if (!w.isShowing) continue
+            if (w is Frame) continue
+            val buttons = buttonTexts(w)
+            lines.add("${w.javaClass.simpleName}｜${titleOf(w).take(40)}｜${buttons.joinToString("/")}")
+        }
+        return if (lines.isEmpty()) "（本进程没有可见的弹出窗口）" else lines.joinToString("\n")
     }
 
     private fun reset() {
@@ -116,12 +142,24 @@ object HostConfirmWatcher {
     private fun tryApprove(hit: DialogHit, now: Long) {
         if (approved) return
         val settings = PetSettings.getInstance()
-        val waitMs = when (settings.cbApprovalDanger) {
-            CbDangerPolicy.ASK -> return
-            CbDangerPolicy.AUTO -> 0L
-            CbDangerPolicy.ASK_THEN_ALLOW -> settings.cbApprovalTimeoutSeconds * 1000L
+        // 动作统一问 [ConfirmBroker]：多条通道对同一条确认必须是一个口径，
+        // 免得这个框说「不点」、页面那边又到点替主人点了
+        val decision = ConfirmBroker.latestPending()
+        val clickAt: Long = if (decision != null) {
+            when (decision.action) {
+                ConfirmBroker.Action.NONE -> return
+                ConfirmBroker.Action.CLICK_NOW -> now
+                ConfirmBroker.Action.CLICK_AT_DEADLINE -> decision.deadline
+            }
+        } else {
+            // 没有任何通道上报过这条（探测先于上报）：按危险档位兜底
+            when (settings.cbApprovalDanger) {
+                CbDangerPolicy.ASK -> return
+                CbDangerPolicy.AUTO -> now
+                CbDangerPolicy.ASK_THEN_ALLOW -> seenAt + settings.cbApprovalTimeoutSeconds * 1000L
+            }
         }
-        if (now - seenAt < waitMs) return
+        if (now < clickAt) return
         val button = try {
             findApproveButton(hit.window)
         } catch (e: Exception) {
@@ -164,9 +202,24 @@ object HostConfirmWatcher {
             collect(w, body, 0)
             val text = body.toString()
             if (HINTS.any { text.contains(it) }) return DialogHit(w, text.take(200))
+            // 文案没命中就按结构认：同一层里同时有「同意侧」与「拒绝侧」按钮，
+            // 就是宿主的三选一框。宿主改文案时这条兜底仍然有效
+            val buttons = buttonTexts(w)
+            if (buttons.any { APPROVE_HINT.containsMatchIn(it) } &&
+                buttons.any { REJECT_HINT.containsMatchIn(it) }
+            ) {
+                return DialogHit(w, buttons.joinToString(" / ").take(200))
+            }
             diagnose(w, text)
         }
         return null
+    }
+
+    /** 收集窗口里的按钮文案（最多 8 个，够判断三选一即可） */
+    private fun buttonTexts(root: Container): List<String> {
+        val buttons = ArrayList<AbstractButton>(8)
+        collectButtons(root, buttons, 0)
+        return buttons.map { it.text.orEmpty().trim().replace("&", "") }.filter { it.isNotEmpty() }
     }
 
     /** 取证：已经记录过的「窗口类名 + 标题」不再重复记 */

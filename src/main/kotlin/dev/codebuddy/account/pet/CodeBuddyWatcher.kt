@@ -554,6 +554,14 @@ class CodeBuddyWatcher : Disposable {
             return
         }
 
+        // 危险命令改写是否被宿主采纳：宿主日志里会打 `hasModifiedInput=true, modifiedInputKeys=...`。
+        // 这是「改写有没有生效」的唯一自证来源——没有它就只能靠猜。
+        if (line.contains("hasModifiedInput=true")) {
+            val keys = line.substringAfter("modifiedInputKeys=", "").substringBefore('}').trim()
+            CbEventCenter.onHookRewriteApplied(keys, projectName, project.key)
+            return
+        }
+
         // 危险命令原文：宿主 [SafetyRule] 检出即已把这条命令拦住，不存在「等一拍看是不是自动确认」，
         // 所以**检出即提示**。以前先塞进 pending 等一拍，会被并行调用的另一条命令的
         // 「收到用户确认」按项目前缀一起清掉，导致桌宠完全不提示（2026-11-20 实测漏提示）。
