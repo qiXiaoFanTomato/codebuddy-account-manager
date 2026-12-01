@@ -56,7 +56,7 @@ import javax.swing.event.DocumentListener
  * 历史对话浏览器：目录扫描与历史会话浏览合并在同一窗口。
  *
  * 能力：
- *  - 目录扫描：默认只看「最近 7 天」，可切「指定日期」或「全部对话」（切换后自动重扫）
+ *  - 目录扫描：默认只看「今天」，可切「最近 7 天 / 指定日期 / 全部对话」（切换后自动重扫）
  *  - 跨账号汇总所有本地历史会话（只读）
  *  - 关键字 + 账号筛选，可按时间或按项目分组；项目名来自项目路径清单精确反查
  *  - 勾选多个会话后生成 CodeBuddy 官方导入文件（单个 .json / 多个 .zip），
@@ -112,7 +112,7 @@ class HistoryDialog(
     private val checkedIds = LinkedHashSet<String>()
 
     /** 本次扫描实际使用的时间范围与日期，供分组 / 汇总文案复用 */
-    private var activeRange: ScanRange = ScanRange.LAST_7_DAYS
+    private var activeRange: ScanRange = ScanRange.TODAY
     private var activeDate: LocalDate? = null
 
     /** 是否已成功扫描过（切换扫描范围时据此决定要不要自动重扫） */
@@ -165,7 +165,7 @@ class HistoryDialog(
             }
         })
 
-        // 扫描范围：默认最近 7 天；选「指定日期」才启用日期选择
+        // 扫描范围：默认「今天」（枚举第一项）；选「指定日期」才启用日期选择
         for (range in ScanRange.values()) rangeCombo.addItem(range)
         AccountUiKit.styleCombo(rangeCombo) { (it as? ScanRange)?.label ?: "" }
         rangeCombo.addActionListener {
@@ -404,7 +404,7 @@ class HistoryDialog(
         cancelFlag = cancel
         val token = ++scanToken
 
-        val range = rangeCombo.selectedItem as? ScanRange ?: ScanRange.LAST_7_DAYS
+        val range = rangeCombo.selectedItem as? ScanRange ?: ScanRange.TODAY
         val date = selectedDate()
         activeRange = range
         activeDate = if (range == ScanRange.SPECIFIC_DATE) date else null
@@ -472,6 +472,7 @@ class HistoryDialog(
      */
     private fun inRange(conv: HistoryReader.Conversation, range: ScanRange, date: LocalDate): Boolean =
         when (range) {
+            ScanRange.TODAY -> dateOf(conv) == LocalDate.now(zone)
             ScanRange.LAST_7_DAYS -> {
                 val from = LocalDate.now(zone).minusDays(6)
                 val d = dateOf(conv)
@@ -585,6 +586,7 @@ class HistoryDialog(
 
     /** 当前扫描范围的展示文案 */
     private fun rangeLabel(): String = when (activeRange) {
+        ScanRange.TODAY -> "今天"
         ScanRange.LAST_7_DAYS -> "最近 7 天"
         ScanRange.SPECIFIC_DATE -> activeDate?.toString() ?: "指定日期"
         ScanRange.ALL -> "全部对话"
@@ -634,7 +636,12 @@ class HistoryDialog(
         }
 
         listModel.clear()
-        val singleDate = if (activeRange == ScanRange.SPECIFIC_DATE) activeDate else null
+        // 「今天」与「指定日期」都只有一天，分组直接按日期走；其余按 今天 / 昨天 / 最近 7 天 / 更早
+        val singleDate = when (activeRange) {
+            ScanRange.TODAY -> LocalDate.now(zone)
+            ScanRange.SPECIFIC_DATE -> activeDate
+            else -> null
+        }
         var group = ""
         for (conv in ordered) {
             val g = when {
@@ -963,12 +970,14 @@ private enum class GroupMode(val label: String) {
 }
 
 /**
- * 扫描时间范围：
- *  - [LAST_7_DAYS] 默认值，只保留最近 7 天（含今天）有消息的会话
+ * 扫描时间范围（枚举顺序即下拉顺序，第一项为默认）：
+ *  - [TODAY] 默认值，只看今天有消息的会话
+ *  - [LAST_7_DAYS] 最近 7 天（含今天）
  *  - [SPECIFIC_DATE] 只看指定日期有消息的会话
  *  - [ALL] 全部扫描，不做时间过滤
  */
 private enum class ScanRange(val label: String) {
+    TODAY("今天"),
     LAST_7_DAYS("最近 7 天"),
     SPECIFIC_DATE("指定日期"),
     ALL("全部对话"),
